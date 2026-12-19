@@ -83,6 +83,15 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             description="Folders whose git repositories may choose their own bank with a .hindsight/config.toml (comma-separated). Empty = repository config files are ignored.",
         ),
         ProviderField(
+            key="review_mode",
+            label="Memory review (local external only)",
+            kind=KIND_SELECT,
+            default="off",
+            options=tuple(ProviderFieldOption(m, m) for m in ("off", "shadow", "apply")),
+            inline=True,
+            description="Separate model review on Hermes memory nudges. Shadow logs decisions; apply edits or invalidates facts.",
+        ),
+        ProviderField(
             key="recall_budget",
             label="Recall budget",
             kind=KIND_SELECT,

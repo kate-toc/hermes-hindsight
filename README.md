@@ -10,7 +10,42 @@ and the catalog pins it from there.
 
 [View Changelog →](https://hindsight.vectorize.io/changelog/integrations/hermes)
 
-## Install
+## Experimental memory review (this fork only)
+
+The catalog commands below install **upstream**, not this fork. Use this directory as the
+`hindsight` plugin, not alongside another copy. Review is **off by default**.
+
+For a shadow trial on Hermes 1.0.7 with self-hosted Hindsight 1.3.3:
+
+- Select `memory.provider: hindsight` and enable `hindsight` in `plugins.enabled` for
+  in-process hook discovery. Grant `llm.session_fork` under
+  `plugins.entries.hindsight.granted_capabilities`. Keep the `hindsight_review` toolset
+  available to the session. The normal chat cannot submit review decisions.
+- In `$HERMES_HOME/hindsight/config.json`, use `mode: local_external` and set
+  `"review_mode": "shadow"`. Auto-recall must include `world` or `experience`, e.g.
+  `"recall_types": "observation,world,experience"`. The upstream observation-only default
+  produces **no eligible facts**. Review never broadens recall itself.
+- Leave native background memory review enabled. Only `memory_review_due` triggers a
+  separate session fork, never a skill nudge, keyword, or plugin timer. The fork uses
+  the session model and history; enable it only where that data may be processed.
+  It consumes additional inference and may be cancelled by the next turn.
+
+The plugin queues up to 64 distinct primary-bank facts matched to text actually injected
+on text turns, not unused prefetches, reflection answers or other banks. The queue is
+session-local and cleared on a failed recall or session switch. Each review fits complete
+claims into the fork prompt and accepts at most three actions backed by verbatim user text.
+The model judges contradictions; quote matching does **not** prove a contradiction.
+Duplicate, irrelevant or uncertain claims alone do not warrant invalidation.
+
+`shadow` logs counts, action and fact ID without curation requests. Look for `Hindsight review`
+at INFO level. Normal upstream retention is unchanged. `apply` enables a GET, PATCH and
+verification GET on `/v1/default/banks/{bank_id}/memories/{memory_id}`. A changed or invalid
+fact is skipped before writing; the read and update are not atomic. Unverified writes are
+not retried. Invalidation is reversible; a text correction replaces the text, re-embeds it
+and removes derived observations and links for reconsolidation. No documents are deleted.
+Set `review_mode` back to `off` and reload the plugin to stop reviewing.
+
+## Install (upstream)
 
 Hindsight is in the Hermes plugin catalog, so the name is all you need:
 

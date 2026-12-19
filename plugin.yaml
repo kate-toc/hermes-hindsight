@@ -1,4 +1,6 @@
 name: hindsight
+# Load the review hook in the general manager as well as the memory provider.
+kind: standalone
 version: 2.0.0
 description: "Hindsight — long-term memory with knowledge graph, entity resolution, and multi-strategy retrieval."
 # No dependency list here on purpose: Hermes' package manager reads this plugin's own
@@ -6,3 +8,5 @@ description: "Hindsight — long-term memory with knowledge graph, entity resolu
 # the manifest lists), so a copy here would be dead and could only drift. The setup card shows
 # manifest deps only until NousResearch/hermes-agent#128408 lands — display, not installation.
 requires_env: []
+capabilities:
+  - llm.session_fork
