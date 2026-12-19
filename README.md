@@ -56,6 +56,12 @@ An `ok` review closes its snapshot even if it learns nothing. Later turns stay p
 Failed or cancelled forks discard staged claims but leave their evidence eligible for the
 next native memory nudge. There is no independent retry or history search.
 
+Learning requires Hermes to provide a matching `turn_id` to `pre_llm_call` and
+`post_llm_call` and preserve the opening user row's `message_uid`. This keeps tool
+results on both sides of a continuation nudge in the same turn without treating the
+nudge as a user quote. If the opening row is missing or ambiguous, the plugin skips
+that turn rather than matching an older request with the same text.
+
 `learning_max_memories` (default 3, range 1–10) caps the combined facts per review, not
 per turn or per source. The reviewer calls `hindsight_learn` once per selected fact:
 
@@ -73,7 +79,7 @@ the primary bank only. Each item has its own document ID, the matching turn's co
 timestamp, session metadata, `source: hermes_learning`, configured tags and optional entity
 names. Only the fact is sent as content. **Metadata persists the user quote or agent
 summary** (`evidence`), `knowledge_source`, `future_value`, `prompt_version`, the source
-`evidence_turn_id` when available and `evidence_tool` for agent experience. Treat metadata
+`evidence_turn_id` and `evidence_tool` for agent experience. Treat metadata
 as private. The plugin does not attach raw tool outputs, review tickets or result references.
 It filters normalized exact duplicates within one review only. No recent-memory list,
 cross-review search or decision model is used.

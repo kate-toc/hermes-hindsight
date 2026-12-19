@@ -18,6 +18,7 @@ class Context:
         self.cards = []
         self.hooks = {}
         self.tools = {}
+        self.turn_number = 0
         self.handle = Handle()
         self.started = threading.Event()
 
@@ -44,7 +45,11 @@ class Context:
 
     def turn(self, block="", *, due=True, session="session-1", enabled=True, token="lease",
              message="Just a question.", previous=(), results=(), turn_id=None):
-        row = {"role": "user", "content": message}
+        self.turn_number += 1
+        turn_id = turn_id or f"turn-{self.turn_number}"
+        row = {"role": "user", "content": message, "message_uid": f"msg-{self.turn_number}"}
+        self.hooks["pre_llm_call"](session_id=session, turn_id=turn_id, user_message=message,
+                                   conversation_history=[*previous, row.copy()])
         if block:
             row["api_content"] = f"{message}\n\n<memory-context>\n{block}\n</memory-context>"
         self.hooks["post_llm_call"](
@@ -223,7 +228,7 @@ def test_apply_only_new_claims_one_primary_batch(provider, ctx, monkeypatch):
         assert item["metadata"]["prompt_version"] == "v1"
     assert items[1]["metadata"]["evidence"] == "I prefer quiet fans."
     assert items[1]["metadata"]["evidence_turn_id"] == "fan-turn"
-    assert "turn_index" not in items[0]["metadata"] and "evidence_turn_id" not in items[0]["metadata"]
+    assert "turn_index" not in items[0]["metadata"] and items[0]["metadata"]["evidence_turn_id"] == "turn-2"
     assert p._build_retain_kwargs("ordinary")["strategy"] == "ordinary"
     p.shutdown()
 
@@ -385,6 +390,50 @@ def test_sdk_serializes_learning_strategy(provider, ctx, caplog):
     assert datetime.fromisoformat(item["timestamp"]).tzinfo is not None
     assert item["metadata"]["evidence"] == args["evidence"] and args["ticket"] not in str(body)
     assert item["metadata"]["future_value"] == args["future_value"]
+    p.shutdown()
+
+
+def test_continuation_keeps_both_observations_under_original_request(provider, ctx):
+    p, _ = make(provider)
+    message = "Check this build."
+    tool = dict(role="tool", name="read_file", tool_call_id="read", content="Build settings")
+    ctx.turn(message=message, turn_id="build", due=False,
+             previous=[dict(role="user", content=message, message_uid="older"), dict(tool, name="web_search")],
+             results=[tool, dict(role="assistant", content="Checking the build:"),
+                      dict(role="user", content="Continue with the work."),
+                      dict(tool, name="terminal", tool_call_id="run", content="Build passed")])
+    assert len(p._review.pending) == 1
+    turn, = p._review.pending
+    assert (turn.turn_id, turn.message, turn.tools) == ("build", message, ("read_file", "terminal"))
+    p.shutdown()
+
+
+@pytest.mark.parametrize("problem", ["no_pre", "no_turn_id", "no_uid", "lost", "duplicate"])
+def test_never_infer_turn_boundary_from_repeated_text(provider, ctx, problem):
+    p, _ = make(provider)
+    row = dict(role="user", content="Check this build.", message_uid="current")
+    older = dict(row, message_uid="older")
+    if problem == "no_uid":
+        del row["message_uid"]
+    event = dict(session_id="session-1", turn_id=None if problem == "no_turn_id" else "build",
+                 user_message=row["content"])
+    if problem != "no_pre":
+        ctx.hooks["pre_llm_call"](**event, conversation_history=[older, row])
+    history = [older] if problem == "lost" else [older, row, row.copy()] if problem == "duplicate" else [older, row]
+    ctx.hooks["post_llm_call"](**event, conversation_history=history, review_signals=dict(background_review_enabled=True))
+    assert not p._review.pending
+    p.shutdown()
+
+
+def test_late_or_replayed_post_does_not_consume_another_turn(provider, ctx):
+    p, _ = make(provider)
+    row = dict(role="user", content="Check this build.", message_uid="current")
+    event = dict(session_id="session-1", user_message=row["content"], conversation_history=[row])
+    for turn_id in ("aborted", "current"):
+        ctx.hooks["pre_llm_call"](**event, turn_id=turn_id)
+    for turn_id in ("aborted", "current", "current"):
+        ctx.hooks["post_llm_call"](**event, turn_id=turn_id, review_signals=dict(background_review_enabled=True))
+    assert [t.turn_id for t in p._review.pending] == ["current"]
     p.shutdown()
 
 

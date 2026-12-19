@@ -39,7 +39,7 @@ class Turn(NamedTuple):
     message: str
     timestamp: str
     tools: tuple[str, ...]
-    turn_id: str | None
+    turn_id: str
 
 
 # Keep only observation locators, never a second copy of tool outputs. No memory,
@@ -48,17 +48,21 @@ _OBSERVABLE = {"terminal", "execute_code", "read_file", "search_files", "patch",
                "web_extract", "web_search", "browser_exec", "vision_analyze"}
 
 
-def _turn(message, history, turn_id):
+def _turn(message, history, turn_id, uid):
     if not isinstance(message, str) or "<memory-context" in message.casefold():
         return None
+    # Continuation nudges also have role=user. Only the opening UID defines the boundary.
+    starts = [i for i, row in enumerate(history or ()) if isinstance(row, dict) and row.get("message_uid") == uid]
+    if len(starts) != 1:
+        return None
+    start = starts[0]
+    opening = history[start]
+    if opening.get("role") != "user" or opening.get("display_kind") or opening.get("content") != message:
+        return None
     tools = []
-    for row in reversed(history or ()):
+    for row in reversed(history[start + 1:]):
         if not isinstance(row, dict):
             continue
-        if row.get("role") == "user":
-            if row.get("display_kind") or row.get("content") != message:
-                return None
-            break
         name = row.get("tool_name") or row.get("name")
         content = row.get("content")
         risk = row.get("_tool_output_risk") or {}
@@ -68,10 +72,7 @@ def _turn(message, history, turn_id):
                 and isinstance(risk, dict) and risk.get("risk") != "high"
                 and "<memory-context" not in content.casefold()):
             tools.append(name)
-    else:
-        return None  # no reliable current-turn boundary
-    return Turn(message if 8 <= len(message) <= 16384 else "", now().isoformat(),
-                tuple(reversed(tools)), turn_id if isinstance(turn_id, str) else None)
+    return Turn(message if 8 <= len(message) <= 16384 else "", now().isoformat(), tuple(reversed(tools)), turn_id)
 
 
 def _observations(turns):
@@ -148,6 +149,7 @@ class Review:
         self.bank = provider._bank_id
         self.url = provider._api_url
         self.mode = mode
+        self.opening: tuple[str, str] | None = None  # (turn_id, message_uid), not a copy of the prompt
         self.pending = deque(maxlen=32)
         self.idle = threading.Event()
         self.idle.set()
@@ -186,9 +188,7 @@ class Review:
             item = provider._build_retain_kwargs(claim.fact, occurred_at=turn.timestamp)
             # The auto-retain counter does not advance in curated mode.
             item["metadata"].pop("turn_index", None)
-            if turn.turn_id:
-                item["metadata"]["evidence_turn_id"] = turn.turn_id
-            item["metadata"].update(source=_STRATEGY, prompt_version=learning_prompt.VERSION,
+            item["metadata"].update(source=_STRATEGY, evidence_turn_id=turn.turn_id, prompt_version=learning_prompt.VERSION,
                                     knowledge_source=claim.knowledge_source, future_value=claim.future_value,
                                     **evidence)
             item["strategy"] = _STRATEGY
@@ -263,23 +263,45 @@ def register(ctx):
         "parameters": Learning.model_json_schema(),
     })
 
-    def post_llm_call(*, session_id, user_message, conversation_history=None, turn_id=None,
-                      review_signals=None, side_question_token=None, **kwargs):
-        flags = review_signals or {}
-        if flags.get("background_review_enabled") is not True or not ctx.has_capability("llm.session_fork"):
-            return
+    def provider_review():
         # The memory loader and general plugin manager import separate package instances.
         try:
             from plugins.memory import import_provider_module
 
-            module = import_provider_module("hindsight").review
+            return import_provider_module("hindsight").review
         except (ImportError, AttributeError):
+            return None
+
+    def pre_llm_call(*, session_id, turn_id=None, conversation_history=None, **kwargs):
+        module = provider_review()
+        if module is None:
             return
         with module._lock:
             state = module._sessions.get((str(get_hermes_home()), session_id))
             if not state or not state.active():
                 return
-            turn = _turn(user_message, conversation_history, turn_id)
+            # A new turn replaces an abandoned one, even if the new row lacks a UID.
+            state.opening = None
+            row = conversation_history[-1] if conversation_history else None
+            uid = row.get("message_uid") if isinstance(row, dict) else None
+            if isinstance(turn_id, str) and turn_id and isinstance(uid, str) and uid:
+                state.opening = (turn_id, uid)
+
+    def post_llm_call(*, session_id, user_message, conversation_history=None, turn_id=None,
+                      review_signals=None, side_question_token=None, **kwargs):
+        flags = review_signals or {}
+        module = provider_review()
+        if module is None:
+            return
+        with module._lock:
+            state = module._sessions.get((str(get_hermes_home()), session_id))
+            if not state or not state.active() or not state.opening or state.opening[0] != turn_id:
+                return
+            _, uid = state.opening
+            state.opening = None
+            if flags.get("background_review_enabled") is not True or not ctx.has_capability("llm.session_fork"):
+                return
+            turn = _turn(user_message, conversation_history, turn_id, uid)
             if turn is not None:
                 state.pending.append(turn)
             if not (flags.get("memory_review_due") is True and side_question_token and state.idle.is_set()
@@ -339,4 +361,5 @@ def register(ctx):
             state.idle.set()
             logger.warning("Hindsight learning worker unavailable")
 
+    ctx.register_hook("pre_llm_call", pre_llm_call)
     ctx.register_hook("post_llm_call", post_llm_call)
