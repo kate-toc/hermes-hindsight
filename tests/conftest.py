@@ -91,6 +91,7 @@ def _install_hermes_stubs(hermes_home: Path) -> None:
         sys.modules[name] = mod
 
     module("agent")
+    module("agent.redact", redact_sensitive_text=lambda text, **kw: text.replace("synthetic-sensitive", "***"))
     module(
         "agent.memory_provider",
         MemoryProvider=MemoryProvider,
@@ -121,6 +122,7 @@ def _install_hermes_stubs(hermes_home: Path) -> None:
     module(
         "plugins.memory.config_schema",
         KIND_BOOL="bool",
+        KIND_NUMBER="number",
         KIND_SECRET="secret",
         KIND_SELECT="select",
         KIND_TEXT="text",

@@ -2,6 +2,7 @@
 
 from plugins.memory.config_schema import (
     KIND_BOOL,
+    KIND_NUMBER,
     KIND_SECRET,
     KIND_SELECT,
     KIND_TEXT,
@@ -83,13 +84,36 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             description="Folders whose git repositories may choose their own bank with a .hindsight/config.toml (comma-separated). Empty = repository config files are ignored.",
         ),
         ProviderField(
-            key="review_mode",
-            label="Memory review (local external only)",
+            key="auto_retain",
+            label="Retain conversation turns",
+            kind=KIND_BOOL,
+            default=True,
+            inline=True,
+            description="Disable for self-curated apply mode.",
+        ),
+        ProviderField(
+            key="mirror_builtin_memory",
+            label="Mirror built-in memory",
+            kind=KIND_BOOL,
+            default=True,
+            inline=True,
+            description="Copy built-in memory writes to Hindsight. Disable for self-curated apply mode.",
+        ),
+        ProviderField(
+            key="learning_mode",
+            label="Self-curated learning (local external only)",
             kind=KIND_SELECT,
             default="off",
             options=tuple(ProviderFieldOption(m, m) for m in ("off", "shadow", "apply")),
             inline=True,
-            description="Separate model review on Hermes memory nudges. Shadow logs decisions; apply edits or invalidates facts.",
+            description="Shadow logs counts only. Apply requires both automatic writers off and the hermes_learning chunks strategy.",
+        ),
+        ProviderField(
+            key="learning_max_memories",
+            label="Memories per review",
+            kind=KIND_NUMBER,
+            default="3",
+            description="Maximum across both sources (1–10). Invalid values disable learning.",
         ),
         ProviderField(
             key="recall_budget",

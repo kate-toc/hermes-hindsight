@@ -10,40 +10,82 @@ and the catalog pins it from there.
 
 [View Changelog →](https://hindsight.vectorize.io/changelog/integrations/hermes)
 
-## Experimental memory review (this fork only)
+## Experimental self-curated memory (this fork only)
 
-The catalog commands below install **upstream**, not this fork. Use this directory as the
-`hindsight` plugin, not alongside another copy. Review is **off by default**.
+The catalog commands below install **upstream**, not this fork. Install this directory as the
+`hindsight` plugin, not alongside another copy. The earlier correction implementation is on
+`feat/memory-correction`. This branch only adds facts; it never edits or invalidates them.
+The old `review_mode` setting does not enable learning.
 
-For a shadow trial on Hermes 1.0.7 with self-hosted Hindsight 1.3.3:
+### Trial setup
 
-- Select `memory.provider: hindsight` and enable `hindsight` in `plugins.enabled` for
-  in-process hook discovery. Grant `llm.session_fork` under
-  `plugins.entries.hindsight.granted_capabilities`. Keep the `hindsight_review` toolset
-  available to the session. The normal chat cannot submit review decisions.
-- In `$HERMES_HOME/hindsight/config.json`, use `mode: local_external` and set
-  `"review_mode": "shadow"`. Auto-recall must include `world` or `experience`, e.g.
-  `"recall_types": "observation,world,experience"`. The upstream observation-only default
-  produces **no eligible facts**. Review never broadens recall itself.
-- Leave native background memory review enabled. Only `memory_review_due` triggers a
-  separate session fork, never a skill nudge, keyword, or plugin timer. The fork uses
-  the session model and history; enable it only where that data may be processed.
-  It consumes additional inference and may be cancelled by the next turn.
+1. On Hermes 1.0.7 select `memory.provider: hindsight`, include `hindsight` in
+   `plugins.enabled` for in-process hooks and grant `llm.session_fork` under
+   `plugins.entries.hindsight.granted_capabilities`. Keep the `hindsight_review` toolset
+   available to the primary session. Leave native background memory review enabled.
+   For chat notifications, also grant `conversation.cards` in the same list.
+2. On the target Hindsight 1.3.3 bank, add the named strategy `hermes_learning` under
+   `retain_strategies` with `retain_extraction_mode` set to `chunks`. Keep other strategies
+   and the bank default unchanged. This skips LLM fact extraction for learning items:
+   Hindsight stores a world fact per chunk. Consolidation and recall settings are unchanged.
+   With observation-only recall, a new fact may not surface until consolidation succeeds.
+3. In `$HERMES_HOME/hindsight/config.json`, use `"mode": "local_external"` and start with
+   `"learning_mode": "shadow"`. Reload after changes. Look for `Hindsight learning shadow`
+   at INFO level. The review logs counts, not claim text, and submits no retains. Other
+   existing writers are independent. The fork uses the session model and its available
+   history, including previously injected context. Enable only if the model may process
+   that history and tool arguments. It consumes additional inference even in shadow mode.
+4. To write curated facts, set `"auto_retain": false`, `"mirror_builtin_memory": false`
+   and `"learning_mode": "apply"`. If either writer is on, learning stays disabled rather
+   than changing those settings. Manual `hindsight_retain`, previously spooled writes and
+   required pre-compression checkpoints remain independent. To stop learning, set
+   `"learning_mode": "off"` (default); restore other writer settings separately if desired.
 
-The plugin queues up to 64 distinct primary-bank facts matched to text actually injected
-on text turns, not unused prefetches, reflection answers or other banks. The queue is
-session-local and cleared on a failed recall or session switch. Each review fits complete
-claims into the fork prompt and accepts at most three actions backed by verbatim user text.
-The model judges contradictions; quote matching does **not** prove a contradiction.
-Duplicate, irrelevant or uncertain claims alone do not warrant invalidation.
+### What runs
 
-`shadow` logs counts, action and fact ID without curation requests. Look for `Hindsight review`
-at INFO level. Normal upstream retention is unchanged. `apply` enables a GET, PATCH and
-verification GET on `/v1/default/banks/{bank_id}/memories/{memory_id}`. A changed or invalid
-fact is skipped before writing; the read and update are not atomic. Unverified writes are
-not retried. Invalidation is reversible; a text correction replaces the text, re-embeds it
-and removes derived observations and links for reconsolidation. No documents are deleted.
-Set `review_mode` back to `off` and reload the plugin to stop reviewing.
+Only Hermes' `memory_review_due` signal triggers the separate background fork. No skills
+fallback, timer, recall requirement or historical scan. The plugin checks the primary bank's
+resolved strategy before inference and again before writing. An unavailable bank, missing
+strategy or unsupported configuration read skips the review. Keep the strategy stable:
+checking it and retaining are not an atomic operation. The client needs `aget_bank_config`
+and per-item `strategy` support (offline request serialization tested with client 1.2.0).
+
+The [v1 prompt](learning_prompt.py) uses older history for context. New evidence comes
+from the session's last completed review onward, up to 32 recent text turns held in memory.
+An `ok` review closes its snapshot even if it learns nothing. Later turns stay pending.
+Failed or cancelled forks discard staged claims but leave their evidence eligible for the
+next native memory nudge. There is no independent retry or history search.
+
+`learning_max_memories` (default 3, range 1–10) caps the combined facts per review, not
+per turn or per source. The reviewer calls `hindsight_learn` once per selected fact:
+
+- `user`: a brief exact quote from an original user message (messages of 8–16,384
+  characters). Injected memory sidecars aren't used as user evidence.
+- `agent_experience`: a short observation summary prefixed by a review-local result
+  reference such as `[T1.2]`. The index lists eligible tool names, not outputs, for up to
+  32 results per turn and 96 per review. Memory lookups, session searches, blocked calls
+  and results marked high risk are excluded. Short requests like “Go” can still yield
+  tool evidence. The plugin checks the quote or reference, not whether the evidence
+  logically supports the claim. That judgment belongs to the reviewer.
+
+After a successful apply review, one synchronous batch runs on the background worker, to
+the primary bank only. Each item has its own document ID, the matching turn's completion
+timestamp, session metadata, `source: hermes_learning`, configured tags and optional entity
+names. Only the fact is sent as content. **Metadata persists the user quote or agent
+summary** (`evidence`), `knowledge_source`, `future_value`, `prompt_version`, the source
+`evidence_turn_id` when available and `evidence_tool` for agent experience. Treat metadata
+as private. The plugin does not attach raw tool outputs, review tickets or result references.
+It filters normalized exact duplicates within one review only. No recent-memory list,
+cross-review search or decision model is used.
+
+After Hindsight acknowledges the entire synchronous batch, the plugin can post a
+**Hindsight learning** notice in the originating conversation. Only fact texts appear,
+separated by ` · `. Desktop and Web App use the internal `review:` prefix to style the
+notice and group consecutive reviews. It remains a separate card, not a change to the
+native review summary. Other clients may show the literal prefix. Long batches split
+between facts. Shadow, empty and unconfirmed writes produce no card.
+The receipt is not confirmation of downstream consolidation. An unavailable card route or
+missing card permission does not affect retention. Ambiguous writes are never replayed.
 
 ## Install (upstream)
 
@@ -424,6 +466,8 @@ Renaming, moving and deleting pages are left to the Hindsight UI.
 
 | Key | Default | Description |
 |-----|---------|-------------|
+| `learning_mode` | `off` | This fork only: `off`, `shadow` or `apply`. See trial setup above. |
+| `learning_max_memories` | `3` | This fork only: combined cap per review (integer 1–10). Invalid values disable learning. |
 | `auto_retain` | `true` | Automatically retain conversation turns. Sub-agent (`delegate_task`) runs are never auto-retained, and kanban workers only with `retain_kanban`; their parent session keeps its own turns. |
 | `retain_cron` | `false` | Also auto-retain scheduled (cron) runs. Off by default, so job output stays out of the user's memory; the `hindsight_retain` tool still works in cron runs. |
 | `retain_kanban` | `false` | Let kanban workers write to memory: auto-retain of their turns, the `hindsight_retain` tool and the copy of built-in memory writes. Off by default, so a worker recalls and reflects on its profile's bank but never writes to it. Turn it on when the workers' runs are the only record of their work. |
@@ -434,7 +478,7 @@ Renaming, moving and deleting pages are left to the Hindsight UI.
 | `retain_tags` | — | Default tags applied to retained memories; merged with per-call tool tags. JSON list or comma-separated text. Accepts the [tag placeholders](#tag-placeholders). |
 | `observation_scopes` | `shared` | How observations are grouped by tag during consolidation: `shared` (one scope for the whole bank, so observations merge across sessions; the `session:`/`parent:` tags stay on the facts for filtering), `combined` (one scope per exact tag set, which here means one per session), `per_tag` (one pass per tag), `all_combinations` (every tag subset, expensive), or a JSON list of tag lists for custom scopes (e.g. `[["user:alice"], ["project-x"]]`). |
 | `retain_source` | — | Opt-in `metadata.source` attached to retained memories (identifies the storing client, e.g. `hermes`). Empty by default — no attribution tag ships unless you set it. |
-| `retain_strategy` | — | Named retain strategy sent with every stored item (`HINDSIGHT_RETAIN_STRATEGY`). The bank must define it under `retain_strategies`; an unknown name is ignored by the server. Empty lets the bank decide. |
+| `retain_strategy` | — | Named retain strategy for ordinary retains, not self-curated facts (`HINDSIGHT_RETAIN_STRATEGY`). The bank must define it under `retain_strategies`; an unknown name is ignored by the server. Empty lets the bank decide. |
 | `retain_indicator` | `true` | Show a `💭 Hindsight — saving to memory…` status line when a turn is saved (or that earlier saves failed, so a broken save path is not silent). Turn off for customer-facing agents. |
 | `retain_user_prefix` | `User` | Label used before user turns in auto-retained transcripts. A turn Hermes marks as written by another agent gets that agent's name as its role and label instead (`Bot` when it has none) |
 | `retain_assistant_prefix` | `Assistant` | Label used before assistant turns in auto-retained transcripts. The tools the agent called that turn go just before it, as one `Tool call: name(args)` line each (arguments cut short, output never sent), so a reply that summarises a page or video is not stored as the agent's or the user's own experience |
@@ -642,7 +686,7 @@ The docs build runs the same script with `--check`, so a stale page fails the bu
 
 ```bash
 uv sync
-uv run pytest tests -v
+uv run pytest --confcutdir=tests tests -v
 ```
 
 Hermes Agent is not on PyPI, so `tests/conftest.py` stubs the Hermes core interfaces the

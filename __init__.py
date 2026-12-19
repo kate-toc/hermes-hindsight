@@ -829,7 +829,6 @@ class HindsightMemoryProvider(MemoryProvider):
         self._prefetch_result, self._prefetch_count = "", 0
         self._prefetch_lock = threading.Lock()
         self._review = None
-        self._prefetch_facts = ()
         self._prefetch_thread = None
         # Whether a background recall was queued in this session. Until one is, prefetch() queues
         # one for its own message: the first turn of a session has no previous turn to warm it.
@@ -1005,10 +1004,15 @@ class HindsightMemoryProvider(MemoryProvider):
                 "choices": ["hybrid", "context", "tools"],
             },
             {
-                "key": "review_mode",
-                "description": "Separate local-external memory review (apply can modify the bank)",
+                "key": "learning_mode",
+                "description": "Learn new facts on memory nudges (local external only; apply writes new facts)",
                 "default": "off",
                 "choices": ["off", "shadow", "apply"],
+            },
+            {
+                "key": "learning_max_memories",
+                "description": "Maximum memories per learning review (1–10)",
+                "default": 3,
             },
             {
                 "key": "recall_prefetch_method",
@@ -1603,7 +1607,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._review = None
         with self._prefetch_lock:
             self._prefetch_generation += 1
-            self._prefetch_result, self._prefetch_count, self._prefetch_facts = "", 0, ()
+            self._prefetch_result, self._prefetch_count = "", 0
         self._session_id = str(session_id or "").strip()
         self._prefetch_queued = False  # a new session: its first turn queues its own recall
         self._parent_session_id = str(kwargs.get("parent_session_id", "") or "").strip()
@@ -2128,7 +2132,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Prefetch: skipped (%s)", why)
         return why is not None
 
-    def _recall(self, query: str, *, primary=None) -> list:
+    def _recall(self, query: str) -> list:
         """Semantic recall across the write set (primary bank first, then
         mirrors/additional banks), then any recall-only banks. A result whose text an
         earlier bank already returned is dropped.
@@ -2203,8 +2207,6 @@ class HindsightMemoryProvider(MemoryProvider):
             # through untouched, so a single-bank recall is exactly the server's response.
             kept = [r for r in bank_results if getattr(r, "text", None) not in seen]
             results.extend(kept)
-            if primary is not None and not is_extra:
-                primary.extend(kept)
             seen.update(text for r in kept if (text := getattr(r, "text", None)))
         return results
 
@@ -2220,7 +2222,7 @@ class HindsightMemoryProvider(MemoryProvider):
             raise
         return resp.text
 
-    def _do_recall(self, query: str, *, primary=None) -> tuple[str, int]:
+    def _do_recall(self, query: str) -> tuple[str, int]:
         """One recall/reflect for *query* (background prefetch and ``recall_sync`` paths)
         -> (text, memory count); the count is 0 for reflect (synthesis) and on error, where the text
         is ``_RECALL_FAILED_NOTE``."""
@@ -2236,7 +2238,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug(
                 "Recall: calling recall (bank=%s, query_len=%d, budget=%s)", self._bank_id, len(query), self._budget
             )
-            results = self._recall(query, primary=primary)
+            results = self._recall(query)
             logger.debug("Recall: returned %d results", len(results))
             tz = _hermes_now().tzinfo
             return "\n".join(f"- {_format_memory(r, tz)}" for r in results if r.text), len(results)
@@ -2244,19 +2246,8 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.warning("Hindsight recall failed: %s", e, exc_info=True)
             return _RECALL_FAILED_NOTE, 0
 
-    def _warm_recall(self, query: str):
-        # Keep identities with the exact result until it is consumed, not when the worker finishes.
-        state = self._review
-        if state is None:
-            return (*self._do_recall(query), ())
-        primary = []
-        text, count = self._do_recall(query, primary=primary)
-        return text, count, state.facts(primary) if count and state is self._review else ()
-
-    def _finish_prefetch(self, result: str, count: int, facts=()) -> str:
+    def _finish_prefetch(self, result: str, count: int) -> str:
         """Record indicator state (cleared on empty turns, never a stale count); format the block."""
-        if self._review is not None:
-            self._review.offer(facts, failed=result == _RECALL_FAILED_NOTE)
         if result == _RECALL_FAILED_NOTE:
             self._last_recall_returned, self._last_recall_count = False, 0
             return result
@@ -2284,7 +2275,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # injected memories match this turn's query, not the previous turn's.
         # See NousResearch/hermes-agent#5820.
         if self._recall_sync:
-            return self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._warm_recall(query)))
+            return self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._do_recall(query)))
         # The first turn of a session has no previous turn to have warmed a result, so it would
         # inject nothing — and a new device's first question ("my doctor wants me on amoxicillin")
         # is where a forgotten allergy costs most. Start the background recall for this message
@@ -2296,9 +2287,9 @@ class HindsightMemoryProvider(MemoryProvider):
         # The background worker's result: the previous turn's, or this one's on a first turn.
         self._join_prefetch(_PREFETCH_JOIN_SECONDS, log=True)
         with self._prefetch_lock:
-            result, count, facts = self._prefetch_result, self._prefetch_count, self._prefetch_facts
-            self._prefetch_result, self._prefetch_count, self._prefetch_facts = "", 0, ()
-        return self._finish_prefetch(result, count, facts)
+            result, count = self._prefetch_result, self._prefetch_count
+            self._prefetch_result, self._prefetch_count = "", 0
+        return self._finish_prefetch(result, count)
 
     def recall_status(self) -> Optional[RecallStatus]:
         """Count injected by the last prefetch; None if nothing injected or ``recall_indicator=false``."""
@@ -2324,11 +2315,11 @@ class HindsightMemoryProvider(MemoryProvider):
             # retain to be recall-visible so the warmed context includes it.
             if self._prefetch_waits_for_retain:
                 self._wait_for_retains_drained(self._prefetch_retain_drain_timeout)
-            text, count, facts = self._warm_recall(query)
+            text, count = self._do_recall(query)
             if text:
                 with self._prefetch_lock:
                     if generation == self._prefetch_generation:
-                        self._prefetch_result, self._prefetch_count, self._prefetch_facts = text, count, facts
+                        self._prefetch_result, self._prefetch_count = text, count
 
         self._prefetch_thread = spawn_context_thread(_run, name="hindsight-prefetch")
         self._prefetch_thread.start()
@@ -2838,7 +2829,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._join_prefetch(_PREFETCH_JOIN_SECONDS)
         with self._prefetch_lock:
             self._prefetch_generation += 1  # a worker still running past the join must not land here
-            self._prefetch_result, self._prefetch_count, self._prefetch_facts = "", 0, ()
+            self._prefetch_result, self._prefetch_count = "", 0
         self._prefetch_queued = False  # the new session's first turn queues its own recall
 
         # 3. Rotate to the new session.

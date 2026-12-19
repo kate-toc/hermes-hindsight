@@ -10,3 +10,4 @@ description: "Hindsight — long-term memory with knowledge graph, entity resolu
 requires_env: []
 capabilities:
   - llm.session_fork
+  - conversation.cards
