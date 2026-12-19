@@ -185,7 +185,9 @@ def test_shadow_observations_and_recent_evidence_only(provider, ctx, caplog):
     with caplog.at_level("INFO"):
         finish(ctx, p._review)
     assert not bank.retains and not stage(ctx, args)
-    assert not ctx.cards and "shadow" in caplog.text and "facts=2" in caplog.text
+    assert ctx.cards == [{"text": "review:Shadow · not saved to Hindsight: "
+                                  "The user prefers small servers. · The user prefers quiet fans."}]
+    assert "shadow" in caplog.text and "facts=2" in caplog.text
     assert "servers" not in caplog.text and "quiet fans" not in caplog.text
     ctx.started.clear()
     ctx.handle = Handle()
@@ -437,8 +439,9 @@ def test_late_or_replayed_post_does_not_consume_another_turn(provider, ctx):
     p.shutdown()
 
 
-def test_agent_experience_requires_recent_observation(provider, ctx, caplog):
-    p, bank = apply_provider(provider)
+@pytest.mark.parametrize("mode", ["shadow", "apply"])
+def test_agent_experience_requires_recent_observation(provider, ctx, caplog, mode):
+    p, bank = make(provider) if mode == "shadow" else apply_provider(provider)
     tool = dict(role="tool", name="terminal", tool_call_id="run1", content="23 passed; raw detail")
     ctx.turn(message="Go.", turn_id="test-turn", previous=[dict(role="user", content="old"), dict(tool, name="read_file")],
              results=[dict(role="assistant", content="Unsupported assertion"), tool,
@@ -459,6 +462,11 @@ def test_agent_experience_requires_recent_observation(provider, ctx, caplog):
     assert stage(ctx, agent) and stage(ctx, args)
     assert not ctx.cards
     finish(ctx, p._review)
+    if mode == "shadow":
+        assert ctx.cards == [{"text": f"review:Shadow · not saved to Hindsight: {agent['fact']} · {args['fact']}"}]
+        assert not bank.retains and agent["fact"] not in caplog.text
+        p.shutdown()
+        return
     assert ctx.cards == [{"text": f"review:Hindsight learning: {agent['fact']} · {args['fact']}"}]
     batch, = bank.retains
     item, user = batch["items"]
@@ -479,6 +487,8 @@ def test_review_boundary_tracks_completed_window_not_writes(provider, ctx, outco
     ctx.turn(message="Use smaller fans.", due=False)
     ctx.handle.outcome = outcome
     finish(ctx, p._review)  # no calls, still a completed review if ok
+    expected = [{"text": "review:Shadow · not saved to Hindsight: 0 candidates."}]
+    assert ctx.cards == (expected if outcome == "ok" else [])
     ctx.started.clear()
     ctx.handle = Handle()
     new = begin(ctx, p, "An unrelated question.")
@@ -500,6 +510,22 @@ def test_evidence_stays_scoped_and_redacted(provider, ctx):
     assert not stage(ctx, dict(args, future_value="synthetic-sensitive"))
     finish(ctx, p._review)
     assert not bank.retains and not ctx.cards
+    p.shutdown()
+
+
+@pytest.mark.parametrize("problem", ["cancelled", "error", "missing_grant", "switch"])
+def test_shadow_does_not_publish_staged_text_on_failure_or_lost_access(provider, ctx, problem):
+    p, bank = make(provider)
+    state = p._review
+    assert stage(ctx, begin(ctx, p))
+    if problem == "missing_grant":
+        ctx.has_capability = lambda name: name == "llm.session_fork"
+    elif problem == "switch":
+        p.on_session_switch("next-session")
+    else:
+        ctx.handle.outcome = problem
+    finish(ctx, state)
+    assert not ctx.cards and not bank.retains
     p.shutdown()
 
 
@@ -538,18 +564,22 @@ def test_notify_best_effort_after_ack(provider, ctx, caplog, problem):
 def test_review_notice_preserves_fact_punctuation_and_skips_empty():
     assert not list(plugin.review._cards([]))
     fact = "Build v1: the label uses A · B."
-    assert list(plugin.review._cards([{"content": fact}])) == [{"text": f"review:Hindsight learning: {fact}"}]
+    assert list(plugin.review._cards([fact])) == [{"text": f"review:Hindsight learning: {fact}"}]
 
 
-def test_large_notifications_split_between_facts(provider, ctx):
-    p, _ = make(provider, learning_mode="apply", auto_retain=False, mirror_builtin_memory=False,
-                learning_max_memories=10)
+@pytest.mark.parametrize("mode, prefix", [
+    ("apply", "review:Hindsight learning: "),
+    ("shadow", "review:Shadow · not saved to Hindsight: "),
+])
+def test_large_notifications_split_between_facts(provider, ctx, mode, prefix):
+    p, bank = make(provider, learning_mode=mode, auto_retain=False, mirror_builtin_memory=False,
+                   learning_max_memories=10)
     args = begin(ctx, p)
     facts = [str(i) + "x" * 511 for i in range(10)]
     for fact in facts:
         assert stage(ctx, dict(args, fact=fact))
     finish(ctx, p._review)
-    prefix = "review:Hindsight learning: "
+    assert bool(bank.retains) == (mode == "apply")
     assert all(card["text"].startswith(prefix) and len(card["text"]) <= 2000 for card in ctx.cards)
     assert " · ".join(card["text"].removeprefix(prefix) for card in ctx.cards) == " · ".join(facts)
     p.shutdown()

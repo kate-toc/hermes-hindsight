@@ -106,7 +106,8 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             default="off",
             options=tuple(ProviderFieldOption(m, m) for m in ("off", "shadow", "apply")),
             inline=True,
-            description="Shadow logs counts only. Apply requires both automatic writers off and the hermes_learning chunks strategy.",
+            description="Shadow previews proposals in chat history with conversation.cards, without writing to Hindsight. "
+                        "Apply requires both automatic writers off and the hermes_learning chunks strategy.",
         ),
         ProviderField(
             key="learning_max_memories",

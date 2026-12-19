@@ -23,7 +23,8 @@ The old `review_mode` setting does not enable learning.
    `plugins.enabled` for in-process hooks and grant `llm.session_fork` under
    `plugins.entries.hindsight.granted_capabilities`. Keep the `hindsight_review` toolset
    available to the primary session. Leave native background memory review enabled.
-   For chat notifications, also grant `conversation.cards` in the same list.
+   For chat notifications, also grant `conversation.cards` in the same list. This lets
+   Hermes store proposed memory texts in chat history even during shadow reviews.
 2. On the target Hindsight 1.3.3 bank, add the named strategy `hermes_learning` under
    `retain_strategies` with `retain_extraction_mode` set to `chunks`. Keep other strategies
    and the bank default unchanged. This skips LLM fact extraction for learning items:
@@ -84,14 +85,19 @@ as private. The plugin does not attach raw tool outputs, review tickets or resul
 It filters normalized exact duplicates within one review only. No recent-memory list,
 cross-review search or decision model is used.
 
-After Hindsight acknowledges the entire synchronous batch, the plugin can post a
-**Hindsight learning** notice in the originating conversation. Only fact texts appear,
-separated by ` · `. Desktop and Web App use the internal `review:` prefix to style the
-notice and group consecutive reviews. It remains a separate card, not a change to the
-native review summary. Other clients may show the literal prefix. Long batches split
-between facts. Shadow, empty and unconfirmed writes produce no card.
-The receipt is not confirmation of downstream consolidation. An unavailable card route or
-missing card permission does not affect retention. Ambiguous writes are never replayed.
+With `conversation.cards`, the plugin posts a display-only notice in the originating chat:
+
+- **Shadow · not saved to Hindsight** shows proposed memory texts or `0 candidates.`
+  after a successful review. These proposals persist in Hermes chat history, not in the
+  Hindsight bank. A failed, skipped or cancelled review is not an empty review and posts nothing.
+- **Hindsight learning** shows saved texts only after Hindsight acknowledges the entire
+  nonempty apply batch. The receipt does not confirm downstream consolidation.
+
+Neither notice includes evidence, future value or other fact metadata. Desktop and Web App
+use the internal `review:` prefix to style these cards and group adjacent reviews. This does
+not modify the native review summary. Other clients may show the literal prefix. Long batches
+split between facts and repeat the label. An unavailable card route or missing card permission
+does not affect retention. Ambiguous writes are never replayed.
 
 ## Install (upstream)
 

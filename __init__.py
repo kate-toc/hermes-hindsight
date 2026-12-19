@@ -1005,7 +1005,8 @@ class HindsightMemoryProvider(MemoryProvider):
             },
             {
                 "key": "learning_mode",
-                "description": "Learn new facts on memory nudges (local external only; apply writes new facts)",
+                "description": "Local external only. With conversation.cards, shadow previews proposals in chat history. "
+                               "Only apply writes learned facts to Hindsight.",
                 "default": "off",
                 "choices": ["off", "shadow", "apply"],
             },

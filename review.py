@@ -103,12 +103,11 @@ def _safe(value, ticket):
             and redact_sensitive_text(value, force=True, redact_url_credentials=True) == value)
 
 
-def _cards(items):
+def _cards(facts, *, shadow=False):
     # Desktop and Web App recognize review: rows and group adjacent notices.
-    heading = "review:Hindsight learning: "
+    heading = "review:Shadow · not saved to Hindsight: " if shadow else "review:Hindsight learning: "
     text = ""
-    for item in items:
-        fact = item["content"]
+    for fact in facts:
         candidate = f"{text} · {fact}" if text else heading + fact
         if len(candidate) > 2000:  # Hermes card limit; each fact is at most 512 characters.
             yield {"text": text}
@@ -116,6 +115,8 @@ def _cards(items):
         text = candidate
     if text:
         yield {"text": text}
+    elif shadow:
+        yield {"text": heading + "0 candidates."}
 
 
 def attach(provider):
@@ -207,17 +208,17 @@ class Review:
             if (result.success is True and result.bank_id == self.bank and result.var_async is False
                     and result.items_count == len(items)):
                 logger.info("Hindsight learning acknowledged: facts=%d", len(items))
-                self._notify(ctx, items)
+                self._notify(ctx, [item["content"] for item in items])
                 return
         except Exception:
             pass  # SDK errors may include submitted text.
         logger.warning("Hindsight learning write unverified; not retrying")
 
-    def _notify(self, ctx, items):
+    def _notify(self, ctx, facts):
         # spawn_context_thread preserves the originating conversation binding.
         # Never guess a destination or turn a display failure into a write retry.
         try:
-            for card in _cards(items):
+            for card in _cards(facts, shadow=self.mode == "shadow"):
                 if not self.active() or not ctx.has_capability("conversation.cards"):
                     return
                 if ctx.post_card(card).get("ok") is not True:
@@ -346,7 +347,9 @@ def register(ctx):
                     while state.pending and id(state.pending[0]) in reviewed:
                         state.pending.popleft()
                 logger.info("Hindsight learning %s: facts=%d", state.mode, len(staged))
-                if state.mode == "apply" and staged:
+                if state.mode == "shadow":
+                    state._notify(ctx, [claim.fact for claim, _, _ in staged.values()])
+                elif state.mode == "apply" and staged:
                     state.retain(staged, ctx)
             except Exception:
                 logger.warning("Hindsight learning unavailable")
