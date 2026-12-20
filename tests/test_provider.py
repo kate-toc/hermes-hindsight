@@ -197,6 +197,27 @@ def test_recall_sends_no_score_floor_by_default(provider):
     instance, fake = provider({}, client=FakeClient(recall_texts=["fact one"]))
     instance.handle_tool_call("hindsight_recall", {"query": "who am I?"})
     assert "min_scores" not in fake.recalls[0]
+    assert "prefer_observations" not in fake.recalls[0]
+    instance.shutdown()
+
+
+def test_mixed_recall_prefers_observations_in_tool_and_prefetch(provider):
+    instance, fake = provider(
+        {
+            "recall_sync": True,
+            "recall_types": "observation,world,experience",
+            "recall_prefer_observations": True,
+            "recall_min_scores": {"reranker": 0.5},
+        },
+        client=FakeClient(recall_texts=["fact one"]),
+    )
+    instance.handle_tool_call("hindsight_recall", {"query": "who am I?"})
+    instance.prefetch("what do you know?")
+    assert len(fake.recalls) == 2
+    for call in fake.recalls:
+        assert call.get("prefer_observations") is True
+        assert call["types"] == ["observation", "world", "experience"]
+        assert call["min_scores"] == {"reranker": 0.5}
     instance.shutdown()
 
 

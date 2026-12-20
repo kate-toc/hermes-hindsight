@@ -38,6 +38,7 @@ from tools.registry import tool_error
 from utils import read_json_or_empty
 
 from . import review
+from .decision_filter import DecisionFilter
 from .embedded import (
     _CLIENT_MODULES,
     _RETRIABLE_CONNECTION_MARKERS,
@@ -1089,6 +1090,16 @@ class HindsightMemoryProvider(MemoryProvider):
                 "default": "observation",
             },
             {
+                "key": "recall_prefer_observations",
+                "description": "In mixed recall, suppress raw facts already represented by a returned observation (auto-recall and hindsight_recall)",
+                "default": False,
+            },
+            {
+                "key": "recall_decision_threshold",
+                "description": "Optional decision score floor (0–1). Sends the query and dated hits to the profile's HINDSIGHT_DECISION_URL using SPARK_ALL_API_KEY. No default endpoint. Blank disables it.",
+                "default": "",
+            },
+            {
                 "key": "recall_min_scores",
                 "description": 'Minimum relevance per score field, as a JSON object (e.g. {"reranker": 0.25}). Recall always returns up to recall_max_tokens of the best-ranked memories even when none is relevant; memories under a floor are dropped from auto-recall and the hindsight_recall tool, so an off-topic turn injects nothing. Default: no floor',
                 "default": "",
@@ -1978,7 +1989,9 @@ class HindsightMemoryProvider(MemoryProvider):
             self._recall_types = [t.strip() for t in configured_types.split(",") if t.strip()]
         else:
             self._recall_types = list([] if configured_types is None else configured_types) or ["observation"]
+        self._recall_prefer_observations = cfg.get("recall_prefer_observations") is True
         self._recall_min_scores = _normalize_min_scores(cfg.get("recall_min_scores"))
+        self._decision_filter = DecisionFilter(cfg.get("recall_decision_threshold"))
         self._recall_prompt_preamble = cfg.get("recall_prompt_preamble", "")
         self._recall_indicator = bool(cfg.get("recall_indicator", True))
 
@@ -2167,6 +2180,8 @@ class HindsightMemoryProvider(MemoryProvider):
             kwargs.update(tags=self._recall_tags, tags_match=self._recall_tags_match)
         if self._recall_types:
             kwargs["types"] = self._recall_types
+        if self._recall_prefer_observations:
+            kwargs["prefer_observations"] = True
         if self._recall_min_scores:
             kwargs["min_scores"] = self._recall_min_scores
 
@@ -2209,7 +2224,7 @@ class HindsightMemoryProvider(MemoryProvider):
             kept = [r for r in bank_results if getattr(r, "text", None) not in seen]
             results.extend(kept)
             seen.update(text for r in kept if (text := getattr(r, "text", None)))
-        return results
+        return self._decision_filter.apply(query, results, _run_sync)
 
     def _reflect(self, query: str) -> str | None:
         kwargs: Dict[str, Any] = {"bank_id": self._bank_id, "query": query, "budget": self._reflect_budget}
