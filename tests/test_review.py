@@ -43,11 +43,13 @@ class Context:
         self.started.set()
         return self.handle
 
-    def turn(self, block="", *, due=True, session="session-1", enabled=True, token="lease",
-             message="Just a question.", previous=(), results=(), turn_id=None):
+    def turn(self, block="", *, due=True, skill_due=False, session="session-1", enabled=True, token="lease",
+             message="Just a question.", previous=(), results=(), turn_id=None, signals=None, timestamp=None):
         self.turn_number += 1
         turn_id = turn_id or f"turn-{self.turn_number}"
         row = {"role": "user", "content": message, "message_uid": f"msg-{self.turn_number}"}
+        if timestamp is not None:
+            row["timestamp"] = timestamp
         self.hooks["pre_llm_call"](session_id=session, turn_id=turn_id, user_message=message,
                                    conversation_history=[*previous, row.copy()])
         if block:
@@ -55,7 +57,10 @@ class Context:
         self.hooks["post_llm_call"](
             session_id=session, turn_id=turn_id, user_message=message,
             conversation_history=[*previous, row, *results], side_question_token=token,
-            review_signals=dict(memory_review_due=due, skill_review_due=True, background_review_enabled=enabled),
+            review_signals=signals if signals is not None else dict(
+                memory_review_due=due, skill_review_due=skill_due, background_review_enabled=enabled,
+                user_turns_since_memory_review=0 if due else 4, memory_nudge_interval=10,
+                tool_iterations_since_skill_review=11 if skill_due else 2, skill_nudge_interval=10),
         )
 
 
@@ -104,6 +109,145 @@ class Handle:
         return self.ready.wait(timeout)
 
 
+@pytest.mark.parametrize("memory,skill", [(True, False), (False, True), (True, True)])
+def test_native_nudges_share_one_window_and_limit(provider, ctx, memory, skill):
+    p, bank = make(provider, learning_mode="apply", auto_retain=False, mirror_builtin_memory=False,
+                   learning_max_memories=5)
+    ctx.turn(due=memory, skill_due=skill, message="I prefer small servers.")
+    assert ctx.started.wait(2)
+    ticket = ctx.forks[0][1].split("Review ticket: ")[1].split()[0]
+    for i in range(6):
+        assert stage(ctx, dict(ticket=ticket, fact=f"Synthetic claim {i}.", evidence="I prefer small servers.",
+                               knowledge_source="user", future_value="Hardware selection.")) == (i < 5)
+    ctx.turn(due=False, skill_due=True, message="Another statement.")
+    finish(ctx, p._review)
+    assert len(ctx.forks) == len(bank.retains) == 1
+    assert len(bank.retains[0]["items"]) == 5
+    assert [t.message for t in p._review.pending] == ["Another statement."]
+    p.shutdown()
+
+
+def test_skill_nudge_requires_evidence_and_explicit_host_flags(provider, ctx):
+    p, bank = make(provider)
+    ctx.turn(due=False, skill_due=True, message="Go")
+    ctx.turn(due=False, skill_due=True, enabled=False)
+    ctx.turn(signals={"skill_review_due": True})
+    ctx.turn(due=False, skill_due="true")
+    ctx.turn(due=False, skill_due=1)
+    assert p._review.idle.is_set() and not bank.checks and not ctx.forks
+    ctx.turn(signals={"skill_review_due": True, "background_review_enabled": True})
+    assert ctx.started.wait(2)
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 1 and not bank.retains
+    p.shutdown()
+
+
+def events(caplog):
+    return [dict(field.split("=", 1) for field in line.split()[2:]) for line in caplog.messages
+            if line.startswith("Hindsight learning event=")]
+
+
+def test_learning_diagnostics_correlate_without_content(provider, ctx, caplog):
+    caplog.set_level("INFO")
+    p, bank = make(provider, learning_mode="apply", auto_retain=False, mirror_builtin_memory=False,
+                   learning_max_memories=5)
+    ctx.turn(due=False, message="Private statement.")
+    ctx.turn(due=False, skill_due=True, message="Go", token="private-lease", results=[
+        dict(role="tool", name="terminal", tool_call_id="private-call", content="private-result"),
+        dict(role="tool", name="hindsight_recall", tool_call_id="ignored", content="private-memory")])
+    assert ctx.started.wait(2)
+    ticket = ctx.forks[0][1].split("Review ticket: ")[1].split()[0]
+    assert stage(ctx, dict(ticket=ticket, fact="Private fact.", knowledge_source="user",
+                           evidence="Private statement.", future_value="Private value."))
+    ctx.turn(skill_due=True)
+    finish(ctx, p._review)
+    rows = events(caplog)
+    skipped, started, busy = [r for r in rows if r["event"] == "turn"]
+    assert skipped["reason"] == "not_due" and busy["reason"] == "busy" and busy["trigger"] == "both"
+    assert started.items() >= dict(decision="start", trigger="skill", memory_review_due="false",
+                                   skill_review_due="true", background_review_enabled="true",
+                                   user_turns_since_memory_review="4", memory_nudge_interval="10",
+                                   tool_iterations_since_skill_review="11", skill_nudge_interval="10",
+                                   pending_turns="2", evidence_turns="2", limit="5", mode="apply").items()
+    accepted, = [r for r in rows if r["event"] == "fork_accepted"]
+    assert accepted["tool_observations"] == "1"
+    done, = [r for r in rows if r["event"] == "finished"]
+    assert done.items() >= dict(outcome="saved", proposed="1", acknowledged="1", notification="queued").items()
+    assert int(done["duration_ms"]) >= 0 and len(bank.retains) == 1
+    assert len({r["session"] for r in rows}) == 1
+    assert started["trace"] == accepted["trace"] == done["trace"] != busy["trace"]
+    for private in ("private", ticket, "session-1", "turn-2", "msg-2"):
+        assert private not in str(rows).lower()
+    p.shutdown()
+
+
+def test_skip_diagnostics_and_unknown_signals(provider, ctx, caplog):
+    caplog.set_level("INFO")
+    p, bank = make(provider)
+    ctx.turn(signals={})
+    ctx.turn(enabled=False)
+    ctx.turn(message="Go", skill_due=True)
+    ctx.turn(token=None)
+    ctx.turn(signals=dict(background_review_enabled=True, memory_review_due=False,
+                          skill_review_due="secret", skill_nudge_interval="secret"))
+    ctx.has_capability = lambda name: False
+    ctx.turn()
+    rows = events(caplog)
+    assert [r["reason"] for r in rows] == ["missing_signals", "disabled", "no_evidence", "no_lease",
+                                           "missing_signals", "missing_grant"]
+    assert all(r["decision"] == "skip" for r in rows)
+    assert rows[4]["skill_review_due"] == rows[4]["skill_nudge_interval"] == "unknown"
+    assert "secret" not in caplog.text and not ctx.forks and not bank.checks
+    p.shutdown()
+
+
+@pytest.mark.parametrize("status,expected", [("ok", "empty"), ("timeout", "timeout"), ("cancelled", "cancelled"),
+                                              ("error", "error"), ("private-status", "failed"),
+                                              ("refused:private-status", "refused"), ("expired", "timeout")])
+def test_empty_vs_failed_review(provider, ctx, caplog, status, expected):
+    caplog.set_level("INFO")
+    p, bank = apply_provider(provider)
+    ctx.handle.outcome = status
+    cancelled = threading.Event()
+    if status == "expired":
+        ctx.handle.wait = lambda timeout: False
+        ctx.handle.cancel = cancelled.set
+    ctx.turn()
+    finish(ctx, p._review)
+    done, = [r for r in events(caplog) if r["event"] == "finished"]
+    assert done.items() >= dict(outcome=expected, proposed="0", acknowledged="0", notification="not_requested").items()
+    assert cancelled.is_set() == (status == "expired")
+    assert bool(p._review.pending) == (status != "ok")
+    assert not bank.retains and not ctx.cards and "private-status" not in caplog.text
+    p.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["worker_unavailable", "strategy_unavailable", "missing_strategy", "refused"])
+def test_no_fork_diagnostics_preserve_pending_evidence(provider, ctx, caplog, monkeypatch, outcome):
+    caplog.set_level("INFO")
+    p, bank = apply_provider(provider)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private error detail")
+
+    if outcome == "worker_unavailable":
+        monkeypatch.setattr(plugin.review, "spawn_context_thread", fail)
+    elif outcome == "strategy_unavailable":
+        monkeypatch.setattr(p._review, "ready", fail)
+    elif outcome == "missing_strategy":
+        bank.config["config"].clear()
+    else:
+        ctx.fork_session = lambda *args, **kwargs: None
+    ctx.turn(due=False, skill_due=True, message="Go", results=[
+        dict(role="tool", name="terminal", tool_call_id="id", content="private output")])
+    assert p._review.idle.wait(2)
+    start, end = events(caplog)
+    assert start["decision"] == "start" and end["event"] == "finished" and end["outcome"] == outcome
+    assert start["trace"] == end["trace"] and end["acknowledged"] == "0"
+    assert not ctx.forks and not bank.retains and p._review.pending and "private" not in caplog.text
+    p.shutdown()
+
+
 def test_learning_on_memory_nudge_without_injected_facts(provider, ctx):
     p, bank = make(provider)
     ctx.turn(due=False)
@@ -142,7 +286,7 @@ def finish(ctx, state):
 
 
 @pytest.mark.parametrize("limit", [1, 5, 10])
-def test_v1_prompt_and_configured_limit(provider, ctx, limit):
+def test_v2_prompt_and_configured_limit(provider, ctx, limit):
     from hindsight_hermes.config_schema import CONFIG_SCHEMA
 
     p, _ = make(provider, learning_max_memories=limit)
@@ -150,6 +294,7 @@ def test_v1_prompt_and_configured_limit(provider, ctx, limit):
     _, prompt, opts = ctx.forks[0]
     assert "Review the knowledge acquired since your previous long-term memory review." in prompt
     assert "verified version, revision, or observation date" in prompt
+    assert all(key in prompt for key in ("context:", "semantic_type:", "applicability:"))
     assert f"Select up to {limit} distinct memories" in prompt and "{ticket}" not in prompt
     assert len(prompt) <= 8192 and opts["max_iterations"] == limit + 1
     for i in range(limit + 1):
@@ -221,13 +366,17 @@ def test_apply_only_new_claims_one_primary_batch(provider, ctx, monkeypatch):
     assert items[0]["content"] == args["fact"] and items[1]["timestamp"] == first.isoformat()
     assert items[2]["entities"] == [{"text": "SSD"}]
     for item in items:
-        assert item["strategy"] == "hermes_learning" and item["tags"] == ["topic:demo"]
+        assert item["strategy"] == "hermes_learning"
+        assert item["tags"] == ["topic:demo", "source:hermes-learning", "session:session-1"]
         assert item["metadata"]["source"] == "hermes_learning"
         assert item["metadata"]["session_id"] == "session-1"
         assert args["ticket"] not in str(item)
         assert item["metadata"]["knowledge_source"] == "user"
         assert item["metadata"]["future_value"] == args["future_value"]
-        assert item["metadata"]["prompt_version"] == "v1"
+        assert item["metadata"]["prompt_version"] == "v2"
+        assert item["metadata"]["applicability"] == "unspecified"
+        assert item["metadata"]["semantic_type"] == "world"
+        assert item["context"] and item["context"] != item["content"]
     assert items[1]["metadata"]["evidence"] == "I prefer quiet fans."
     assert items[1]["metadata"]["evidence_turn_id"] == "fan-turn"
     assert "turn_index" not in items[0]["metadata"] and items[0]["metadata"]["evidence_turn_id"] == "turn-2"
@@ -336,6 +485,7 @@ def test_ticket_and_control_characters_never_retained(provider, ctx):
 
 @pytest.mark.parametrize("problem", ["timeout", "wrong_count"])
 def test_unverified_write_not_retried(provider, ctx, caplog, problem):
+    caplog.set_level("INFO")
     p, bank = apply_provider(provider)
 
     async def uncertain(**kwargs):
@@ -348,6 +498,7 @@ def test_unverified_write_not_retried(provider, ctx, caplog, problem):
     assert stage(ctx, begin(ctx, p))
     finish(ctx, p._review)
     assert len(bank.retains) == 1 and "unverified" in caplog.text
+    assert events(caplog)[-1].items() >= dict(outcome="write_unverified", acknowledged="unknown").items()
     assert not ctx.cards and "private error detail" not in caplog.text
     p.shutdown()
 
@@ -357,6 +508,157 @@ def test_skip_unsupported_contexts(provider, ctx, mode, context):
     p, bank = provider({"mode": mode, "learning_mode": "shadow"}, client=Bank(), agent_context=context)
     ctx.turn()
     assert p._review is None and not ctx.forks and not bank.checks
+    p.shutdown()
+
+
+def test_learning_origin_uses_provider_repository_and_parent(provider, ctx, tmp_path):
+    root = tmp_path / "demo-project"
+    (root / ".git").mkdir(parents=True)
+    p, bank = provider(dict(mode="local_external", bank_id="demo", learning_mode="apply",
+                            auto_retain=False, mirror_builtin_memory=False, observation_scopes="shared",
+                            retain_tags=["session:session-1", "custom"]), client=Bank(),
+                       cwd=str(root), parent_session_id="parent-1")
+    args = begin(ctx, p)
+    p._cwd = str(tmp_path)
+    p._parent_session_id = "changed"
+    assert stage(ctx, dict(args, applicability="global"))
+    finish(ctx, p._review)
+    item, = bank.retains[0]["items"]
+    assert item["tags"] == ["session:session-1", "custom", "source:hermes-learning",
+                             "parent:parent-1", "project:demo-project"]
+    assert item["metadata"]["origin_project"] == "demo-project"
+    assert item["metadata"]["applicability"] == "global"
+    assert item["observation_scopes"] == "shared" and str(tmp_path) not in str(item)
+    p.shutdown()
+
+
+def test_sensitive_project_and_self_parent_are_omitted(provider, ctx, tmp_path):
+    root = tmp_path / "synthetic-sensitive"
+    (root / ".git").mkdir(parents=True)
+    p, bank = provider(dict(mode="local_external", bank_id="demo", learning_mode="apply",
+                            auto_retain=False, mirror_builtin_memory=False), client=Bank(),
+                       cwd=str(root), parent_session_id="session-1")
+    assert stage(ctx, begin(ctx, p))
+    finish(ctx, p._review)
+    item, = bank.retains[0]["items"]
+    assert item["tags"] == ["source:hermes-learning", "session:session-1"]
+    assert "origin_project" not in item["metadata"] and root.name not in str(item)
+    p.shutdown()
+
+
+def test_timestamp_tracks_the_cited_row_not_the_review_or_other_tools(provider, ctx):
+    from datetime import datetime, timezone
+
+    p, bank = apply_provider(provider)
+    message = "I deployed Atlas last week."
+    tool = dict(role="tool", name="terminal", tool_call_id="first", content="Atlas ready", timestamp=1700000010)
+    ctx.turn(message=message, timestamp=1700000000.5, results=[tool, dict(tool, tool_call_id="second",
+             timestamp="2024-01-01T10:00:00+03:00")], due=False)
+    args = begin(ctx, p)
+    assert stage(ctx, dict(args, evidence=message, fact="The user deployed Atlas."))
+    for i in (1, 2):
+        assert stage(ctx, dict(args, knowledge_source="agent_experience", evidence=f"[T1.{i}] Atlas ready.",
+                               fact=f"Atlas check {i} passed."))
+    finish(ctx, p._review)
+    user, first, second = bank.retains[0]["items"]
+    assert user["timestamp"] == datetime.fromtimestamp(1700000000.5, timezone.utc).isoformat()
+    assert first["timestamp"] == datetime.fromtimestamp(1700000010, timezone.utc).isoformat()
+    assert second["timestamp"] == "2024-01-01T07:00:00+00:00"
+    assert user["metadata"]["timestamp_source"] == "user_message"
+    assert first["metadata"]["timestamp_source"] == "tool_result"
+    assert all("occurred_at" not in i["metadata"] for i in (user, first, second))
+    p.shutdown()
+
+
+def test_invalid_or_absent_row_times_use_labeled_turn_capture(provider, ctx, monkeypatch):
+    from datetime import datetime, timezone
+
+    captured = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(plugin.review, "now", lambda: captured)
+    p, bank = apply_provider(provider)
+    tool = dict(role="tool", name="terminal", content="Build passed", timestamp=float("nan"), tool_call_id="a")
+    ctx.turn(timestamp="2025-01-01T04:00:00", results=[tool, dict(tool, timestamp=True, tool_call_id="b")])
+    assert ctx.started.wait(2)
+    ticket = ctx.forks[0][1].split("Review ticket: ")[1].split()[0]
+    for i, ev in enumerate(("Just a question.", "[T1.1] Build passed", "[T1.2] Build passed")):
+        assert stage(ctx, dict(ticket=ticket, evidence=ev, knowledge_source="agent_experience" if i else "user",
+                               fact=f"Synthetic fact {i}.", future_value="Test fallback"))
+    finish(ctx, p._review)
+    for item in bank.retains[0]["items"]:
+        assert item["timestamp"] == captured.isoformat() and item["metadata"]["timestamp_source"] == "turn_capture"
+    p.shutdown()
+
+
+@pytest.mark.parametrize("suffix", ["1", "T13:15:00Z"])
+def test_user_occurrence_requires_complete_token_at_quote_offset(provider, ctx, suffix):
+    p, _ = apply_provider(provider)
+    quote = "We deployed on 2025-05-01"
+    args = begin(ctx, p, f"Planned 2025-05-01. {quote}{suffix}.")
+    assert not stage(ctx, dict(args, evidence=quote, occurred_at="2025-05-01", fact="Deployment on 2025-05-01."))
+    finish(ctx, p._review)
+    p.shutdown()
+
+
+def test_user_occurrence_accepts_later_complete_quote_match(provider, ctx):
+    p, _ = apply_provider(provider)
+    quote = "We deployed on 2025-05-01"
+    args = begin(ctx, p, f"{quote}1. Correction: {quote}.")
+    assert stage(ctx, dict(args, evidence=quote, occurred_at="2025-05-01", fact="Deployment on 2025-05-01."))
+    finish(ctx, p._review)
+    p.shutdown()
+
+
+def test_occurrence_requires_valid_date_in_exact_evidence_not_a_neighbour(provider, ctx):
+    p, bank = apply_provider(provider)
+    tool = dict(role="tool", name="terminal", tool_call_id="a", content="Private log: completed 2025-05-02T13:15:00Z")
+    ctx.turn(results=[tool, dict(tool, tool_call_id="b", content="Different build 2025-05-03")], due=False)
+    args = begin(ctx, p, "We deployed on 2025-05-01. Invalid date: 2025-02-30.")
+    for wrong in ("2025-05-02", "2025-02-30", "yesterday", "2025-05-01T12:00:00Z"):
+        assert not stage(ctx, dict(args, occurred_at=wrong, fact=f"Deployment on {wrong}."))
+    assert stage(ctx, dict(args, evidence="We deployed on 2025-05-01.", fact="Deployment on 2025-05-01.",
+                           occurred_at="2025-05-01"))
+    for when in ("2025-05-03", "2025-05-02T13:15:00Z"):
+        accepted = stage(ctx, dict(args, knowledge_source="agent_experience", semantic_type="experience",
+                                   evidence=f"[T1.1] Build completed {when}", fact=f"I completed a build {when}.",
+                                   occurred_at=when))
+        assert accepted == (when == "2025-05-02T13:15:00Z")
+    finish(ctx, p._review)
+    user, agent = bank.retains[0]["items"]
+    assert user["metadata"]["occurred_at"] == "2025-05-01"
+    assert agent["metadata"]["occurred_at"] == "2025-05-02T13:15:00Z"
+    assert "Private log" not in str(bank.retains) and "occurred_at" not in user
+    assert user["timestamp"] != user["metadata"]["occurred_at"]
+    p.shutdown()
+
+
+def test_classification_is_not_implied_by_evidence_source(provider, ctx, caplog):
+    p, bank = apply_provider(provider)
+    ctx.turn(results=[dict(role="tool", name="terminal", tool_call_id="r", content="Build passed")])
+    assert ctx.started.wait(2)
+    ticket = ctx.forks[0][1].split("Review ticket: ")[1].split()[0]
+    args = dict(ticket=ticket, knowledge_source="agent_experience", evidence="[T1.1] Build passed.",
+                future_value="Check compatibility.", context="Atlas release validation", applicability="project")
+    assert stage(ctx, dict(args, fact="Atlas builds successfully.", semantic_type="world"))
+    assert stage(ctx, dict(args, fact="I verified the Atlas build.", semantic_type="experience"))
+    finish(ctx, p._review)
+    world, experience = bank.retains[0]["items"]
+    assert [i["metadata"]["semantic_type"] for i in (world, experience)] == ["world", "experience"]
+    for item in (world, experience):
+        assert "fact_type" not in item and item["metadata"]["applicability"] == "project"
+        assert item["context"] == args["context"] and "origin_project" not in item["metadata"]
+    assert args["context"] not in str(ctx.cards) + caplog.text
+    p.shutdown()
+
+
+def test_reject_unsafe_or_forged_learning_fields(provider, ctx):
+    p, bank = apply_provider(provider)
+    args = begin(ctx, p)
+    for bad in (dict(context=args["ticket"]), dict(context="synthetic-sensitive"), dict(context="line\nbreak"),
+                dict(context="a" * 241), dict(semantic_type="experience"), dict(semantic_type="opinion"),
+                dict(applicability="all"), dict(origin_project="other"), dict(tags=["session:other"])):
+        assert not stage(ctx, dict(args, **bad))
+    finish(ctx, p._review)
+    assert not bank.retains
     p.shutdown()
 
 
@@ -379,8 +681,9 @@ def test_sdk_serializes_learning_strategy(provider, ctx, caplog):
     bank._memory_api = SimpleNamespace(retain_memories=capture)
     bank._timeout = 10
     bank.aretain_batch = Hindsight.aretain_batch.__get__(bank)
-    args = begin(ctx, p)
-    assert stage(ctx, {**args, "entities": ["servers"]})
+    args = begin(ctx, p, message="I switched to small servers on 2025-05-01.")
+    assert stage(ctx, {**args, "entities": ["servers"], "context": "Hardware selection",
+                       "applicability": "global", "semantic_type": "world", "occurred_at": "2025-05-01"})
     with caplog.at_level("INFO"):
         finish(ctx, p._review)
     assert "acknowledged: facts=1" in caplog.text
@@ -389,6 +692,10 @@ def test_sdk_serializes_learning_strategy(provider, ctx, caplog):
     assert bank_id == "demo" and body["async"] is False
     assert item["content"] == args["fact"] and item["strategy"] == "hermes_learning"
     assert item["entities"][0]["text"] == "servers"
+    assert item["context"] == "Hardware selection" and "session:session-1" in item["tags"]
+    assert item["metadata"]["applicability"] == "global"
+    assert item["metadata"]["occurred_at"] == "2025-05-01" and item["metadata"]["semantic_type"] == "world"
+    assert all(isinstance(v, str) for v in item["metadata"].values())
     assert datetime.fromisoformat(item["timestamp"]).tzinfo is not None
     assert item["metadata"]["evidence"] == args["evidence"] and args["ticket"] not in str(body)
     assert item["metadata"]["future_value"] == args["future_value"]
@@ -406,7 +713,8 @@ def test_continuation_keeps_both_observations_under_original_request(provider, c
                       dict(tool, name="terminal", tool_call_id="run", content="Build passed")])
     assert len(p._review.pending) == 1
     turn, = p._review.pending
-    assert (turn.turn_id, turn.message, turn.tools) == ("build", message, ("read_file", "terminal"))
+    assert (turn.turn_id, turn.message) == ("build", message)
+    assert [tool.name for tool in turn.tools] == ["read_file", "terminal"]
     p.shutdown()
 
 
@@ -531,6 +839,7 @@ def test_shadow_does_not_publish_staged_text_on_failure_or_lost_access(provider,
 
 @pytest.mark.parametrize("problem", ["missing_grant", "refused", "error", "switched"])
 def test_notify_best_effort_after_ack(provider, ctx, caplog, problem):
+    caplog.set_level("INFO")
     p, bank = apply_provider(provider)
     state = p._review
     args = begin(ctx, p)
@@ -557,6 +866,8 @@ def test_notify_best_effort_after_ack(provider, ctx, caplog, problem):
     finish(ctx, state)
     assert len(ctx.cards) == (1 if problem in ("refused", "error") else 0)
     assert len(bank.retains) == 1 and "unverified" not in caplog.text
+    notification = {"error": "unavailable", "switched": "inactive"}.get(problem, problem)
+    assert events(caplog)[-1].items() >= dict(outcome="saved", acknowledged="1", notification=notification).items()
     assert "private detail" not in caplog.text and args["fact"] not in caplog.text
     p.shutdown()
 

@@ -1,6 +1,6 @@
 """Self-curated learning prompt. Change the version when revising the template."""
 
-VERSION = "v1"
+VERSION = "v2"
 PROMPT = """LONG-TERM MEMORY REVIEW
 
 Review the knowledge acquired since your previous long-term memory review. Use the entire available conversation to understand its context, relationships and significance.
@@ -63,6 +63,10 @@ Call hindsight_learn once per selected memory. Supply the review ticket and the 
 
 - fact: One concise, self-contained declarative claim, exactly as it should be remembered. Preserve necessary context.
 - knowledge_source: user or agent_experience.
+- semantic_type: world for preferences, decisions or objective facts (even if tool-verified); experience only for actions you performed with tool evidence.
+- context: Briefly name the situation or decision behind the claim, without IDs, paths, quotes or logs.
+- applicability: global, project or unspecified. Name any applicable project in the fact; don't infer scope from the workspace.
+- occurred_at: Optional. Only for actual events. Copy the exact YYYY-MM-DD or zoned ISO timestamp from the cited source into both this field and evidence. Omit if uncertain, relative, planned or timeless.
 - evidence: For user knowledge, give a brief exact quote from the original user message. For agent experience, identify the direct observation, such as a test result, measurement or inspected source, and what it established. Do not include secrets, raw logs or entire messages.
 - future_value: Briefly explain how this knowledge could improve a future decision or prevent a mistake.
 - entities: List relevant people, projects, systems or technologies named in the fact, or use an empty list.

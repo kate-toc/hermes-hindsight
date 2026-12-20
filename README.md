@@ -22,7 +22,7 @@ The old `review_mode` setting does not enable learning.
 1. On Hermes 1.0.7 select `memory.provider: hindsight`, include `hindsight` in
    `plugins.enabled` for in-process hooks and grant `llm.session_fork` under
    `plugins.entries.hindsight.granted_capabilities`. Keep the `hindsight_review` toolset
-   available to the primary session. Leave native background memory review enabled.
+   available to the primary session. Leave native background review enabled.
    For chat notifications, also grant `conversation.cards` in the same list. This lets
    Hermes store proposed memory texts in chat history even during shadow reviews.
 2. On the target Hindsight 1.3.3 bank, add the named strategy `hermes_learning` under
@@ -44,18 +44,42 @@ The old `review_mode` setting does not enable learning.
 
 ### What runs
 
-Only Hermes' `memory_review_due` signal triggers the separate background fork. No skills
-fallback, timer, recall requirement or historical scan. The plugin checks the primary bank's
+At `post_llm_call`, either `memory_review_due` or `skill_review_due` can trigger learning
+when `background_review_enabled` is true. Both due on one turn means **one** plugin review
+with one shared cap. Native reviews run independently. The plugin does not change their
+intervals, run a timer, require a recall hit or scan historical sessions. It needs pending
+user or tool evidence. If a review is busy, new evidence stays in the bounded window for
+the next eligible nudge, not a second queued review. The plugin checks the primary bank's
 resolved strategy before inference and again before writing. An unavailable bank, missing
 strategy or unsupported configuration read skips the review. Keep the strategy stable:
 checking it and retaining are not an atomic operation. The client needs `aget_bank_config`
 and per-item `strategy` support (offline request serialization tested with client 1.2.0).
 
-The [v1 prompt](learning_prompt.py) uses older history for context. New evidence comes
+The [v2 prompt](learning_prompt.py) uses older history for context. New evidence comes
 from the session's last completed review onward, up to 32 recent text turns held in memory.
 An `ok` review closes its snapshot even if it learns nothing. Later turns stay pending.
 Failed or cancelled forks discard staged claims but leave their evidence eligible for the
-next native memory nudge. There is no independent retry or history search.
+next native memory or skill nudge. There is no independent retry or history search.
+
+### Reading the learning diagnostics
+
+Filter INFO logs for `Hindsight learning event=`. For sessions with learning attached,
+`session` is the first 16 hex digits of SHA-256 of the UTF-8 session ID. `trace` links
+one turn to its background work. The events omit prompts, quotes, facts, tool outputs,
+raw identifiers, tickets and leases.
+
+- `turn`: native due flags, counters and intervals, trigger, mode, cap, pending and
+  evidence-bearing turn counts, and `decision=start` or `skip` with a reason. Trust the
+  flags, not counter arithmetic: the memory counter can already be zero on a due turn;
+  the skill counter resets after the hook. `unknown` is not `false`.
+- `fork_accepted`: Hermes returned a handle. It may still be deferred. This is not
+  confirmation that inference ran. `tool_observations` counts indexed results.
+- `finished`: elapsed milliseconds from the hook, outcome, staged proposals, acknowledged
+  count and notification status. `empty` is a successful review without accepted claims;
+  `write_unverified` means the saved count is unknown and the write is not retried.
+  A queued card is not proof of display. Apply sends no card for an empty review.
+
+### Evidence and retention
 
 Learning requires Hermes to provide a matching `turn_id` to `pre_llm_call` and
 `post_llm_call` and preserve the opening user row's `message_uid`. This keeps tool
@@ -76,14 +100,35 @@ per turn or per source. The reviewer calls `hindsight_learn` once per selected f
   logically supports the claim. That judgment belongs to the reviewer.
 
 After a successful apply review, one synchronous batch runs on the background worker, to
-the primary bank only. Each item has its own document ID, the matching turn's completion
-timestamp, session metadata, `source: hermes_learning`, configured tags and optional entity
-names. Only the fact is sent as content. **Metadata persists the user quote or agent
+the primary bank only. Each item has its own document ID, session metadata,
+`source: hermes_learning` and optional entity names. Only the fact is sent as content.
+The native `context` holds a short description of the situation (up to 240 characters),
+falling back to the kind of evidence when omitted. **Metadata persists the user quote or agent
 summary** (`evidence`), `knowledge_source`, `future_value`, `prompt_version`, the source
 `evidence_turn_id` and `evidence_tool` for agent experience. Treat metadata
 as private. The plugin does not attach raw tool outputs, review tickets or result references.
 It filters normalized exact duplicates within one review only. No recent-memory list,
 cross-review search or decision model is used.
+
+**Provenance and scope.** The plugin merges configured tags with `source:hermes-learning`,
+`session:<id>`, a distinct `parent:<id>` if present and `project:<name>` when the session
+workspace resolves to a Git repository. This is the originating repository (`origin_project`
+in metadata), not necessarily the subject of the fact. No workspace path is added. The
+reviewer records `applicability` (`global`, `project` or default `unspecified`) and names
+the applicable project in the claim. This does not change bank routing, recall filters or
+configured observation scopes. Use `shared` for consolidation across session tags.
+
+**Meaning and time.** `semantic_type` defaults to `world`; `experience` requires tool
+evidence of an agent action. A tool-verified property can still be `world`. The item
+timestamp (Hindsight `mentioned_at`) uses the cited user or tool row's Unix seconds or
+zoned ISO timestamp, falling back to capture time for that turn. Metadata `timestamp_source`
+identifies `user_message`, `tool_result` or `turn_capture`; `retained_at` is the write clock.
+Optional `occurred_at` must be a valid literal `YYYY-MM-DD` or zoned ISO timestamp in
+the evidence. For tools it must also appear in the cited result (first 16 date tokens
+within 65,536 characters). An unsupported date rejects the proposal. The reviewer decides
+whether a date actually describes the event; omit it for plans, relative dates and timeless facts.
+**These are metadata, not native fact type or occurrence overrides**: `chunks` still
+stores `world` and does not populate the native Occurred fields. There is no second write.
 
 With `conversation.cards`, the plugin posts a display-only notice in the originating chat:
 
