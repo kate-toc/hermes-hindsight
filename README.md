@@ -59,7 +59,30 @@ The [v2 prompt](learning_prompt.py) uses older history for context. New evidence
 from the session's last completed review onward, up to 32 recent text turns held in memory.
 An `ok` review closes its snapshot even if it learns nothing. Later turns stay pending.
 Failed or cancelled forks discard staged claims but leave their evidence eligible for the
-next native memory or skill nudge. There is no independent retry or history search.
+next native memory or skill nudge by default.
+
+Set `"learning_retry_on_next_turn": true` to retry a cancelled, superseded or timed-out
+fork after the next eligible completed turn in the same session. Each interruption can
+arm another retry. It uses the new turn's lease, evidence and a fresh ticket. A coincident
+native nudge starts only one Hindsight review. The normal enabled, capability, turn identity,
+strategy and single-worker checks still apply. No timers, history scans or changes to native
+reviews. A completed review (including an empty result) ends retries; a write with an
+unknown outcome is never replayed. Other failures fall back to normal scheduling.
+
+With retries on, the plugin keeps an in-process handoff for up to 32 recent session
+windows, including the opening turn and message IDs. This lets a replacement provider
+or in-place compression continue the same window. A reset, different session, profile,
+bank, identity or learning mode starts fresh. No evidence is spooled to disk. Restarts
+or cache eviction can discard pending work. After upgrading, fully reload the memory
+provider to enable handoff. Reloading only the hooks leaves retries local to each
+legacy review instance because older providers cannot signal resets.
+
+Set `learning_fork_timeout` in the profile's `hindsight/config.json` to budget the
+entire learning fork, not each model call. For example, `300` allows five minutes
+and makes the plugin wait up to 330 seconds for completion. The extra 30 seconds
+allow for scheduling and cleanup; they do not extend inference. A new user turn
+can still cancel the fork. This setting does not change native reviews or the
+bank's request timeout. Start a new session after changing the setting.
 
 ### Reading the learning diagnostics
 
@@ -71,9 +94,11 @@ raw identifiers, tickets and leases.
 - `turn`: native due flags, counters and intervals, trigger, mode, cap, pending and
   evidence-bearing turn counts, and `decision=start` or `skip` with a reason. Trust the
   flags, not counter arithmetic: the memory counter can already be zero on a due turn;
-  the skill counter resets after the hook. `unknown` is not `false`.
+  the skill counter resets after the hook. `unknown` is not `false`. `trigger=retry`
+  means an interrupted fork was due again without a native nudge.
 - `fork_accepted`: Hermes returned a handle. It may still be deferred. This is not
-  confirmation that inference ran. `tool_observations` counts indexed results.
+  confirmation that inference ran. `timeout_s` is the requested fork budget in
+  seconds. `tool_observations` counts indexed results.
 - `finished`: elapsed milliseconds from the hook, outcome, staged proposals, acknowledged
   count and notification status. `empty` is a successful review without accepted claims;
   `write_unverified` means the saved count is unknown and the write is not retried.
@@ -527,6 +552,8 @@ Renaming, moving and deleting pages are left to the Hindsight UI.
 |-----|---------|-------------|
 | `learning_mode` | `off` | This fork only: `off`, `shadow` or `apply`. See trial setup above. |
 | `learning_max_memories` | `3` | This fork only: combined cap per review (integer 1–10). Invalid values disable learning. |
+| `learning_fork_timeout` | `90` | Whole learning fork in seconds (integer 1–1800). Invalid values skip the review (`invalid_timeout`) and keep pending evidence. |
+| `learning_retry_on_next_turn` | `false` | Retry interrupted learning on the next eligible turn and preserve the evidence window across same-session provider refreshes. Requires boolean `true`. |
 | `auto_retain` | `true` | Automatically retain conversation turns. Sub-agent (`delegate_task`) runs are never auto-retained, and kanban workers only with `retain_kanban`; their parent session keeps its own turns. |
 | `retain_cron` | `false` | Also auto-retain scheduled (cron) runs. Off by default, so job output stays out of the user's memory; the `hindsight_retain` tool still works in cron runs. |
 | `retain_kanban` | `false` | Let kanban workers write to memory: auto-retain of their turns, the `hindsight_retain` tool and the copy of built-in memory writes. Off by default, so a worker recalls and reflects on its profile's bank but never writes to it. Turn it on when the workers' runs are the only record of their work. |

@@ -1017,6 +1017,16 @@ class HindsightMemoryProvider(MemoryProvider):
                 "default": 3,
             },
             {
+                "key": "learning_fork_timeout",
+                "description": "Seconds for the entire learning fork (1–1800). Completion wait adds 30 seconds.",
+                "default": 90,
+            },
+            {
+                "key": "learning_retry_on_next_turn",
+                "description": "Retry interrupted learning reviews after the next eligible turn in this session.",
+                "default": False,
+            },
+            {
                 "key": "recall_prefetch_method",
                 "description": "Auto-recall method",
                 "default": "recall",
@@ -2858,7 +2868,7 @@ class HindsightMemoryProvider(MemoryProvider):
             self._write_bank_ids = self._build_write_bank_ids()
         self._session_turns = []
         self._turn_counter = self._turn_index = self._last_retained_turn_count = 0
-        self._review = review.attach(self)
+        self._review = review.attach(self, reset=reset)
         # The new session reads session_context afresh: the bank may have changed above, and a
         # mental model refreshed since the last session is picked up here, as the docs promise.
         self._session_context_block = None

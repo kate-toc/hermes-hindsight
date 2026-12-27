@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from itertools import islice
 from typing import Literal, NamedTuple
@@ -29,6 +29,8 @@ _TOOL = "hindsight_learn"
 _STRATEGY = "hermes_learning"
 _sessions = weakref.WeakValueDictionary()
 _lock = threading.RLock()
+_windows = OrderedDict()
+_MAX_WINDOWS = 32
 
 
 class _Result(NamedTuple):
@@ -269,12 +271,60 @@ def _cards(facts, *, shadow=False):
         yield {"text": heading + "0 candidates."}
 
 
-def attach(provider):
+class _Window:
+    """Only evidence and coordination survive provider replacement, never write authority."""
+
+    def __init__(self, state, provider):
+        self.scope = (state.bank, state.url, state.mode, state.project, provider._platform,
+                      provider._chat_id, provider._thread_id, provider._user_id, provider._agent_identity,
+                      provider._agent_workspace, tuple(provider._retain_tags), provider._observation_scopes)
+        self.opening = getattr(state, "opening", None)  # (turn_id, message_uid), not a prompt
+        self.pending = state.pending
+        self.idle = state.idle
+        self.retry = False
+
+
+def _bind_window(state, provider):
+    # Under the provider lock. Keep a bounded handoff even if the weakly registered
+    # Review has gone away. Never cache the provider, tickets, leases or staged claims.
+    previous = _windows.pop(state.key, None)
+    window = _Window(state, provider)
+    if provider._config.get("learning_retry_on_next_turn") is True:
+        if previous is not None and previous.scope == window.scope:
+            window = previous
+            state.pending, state.idle = window.pending, window.idle
+        _windows[state.key] = window
+        if len(_windows) > _MAX_WINDOWS:
+            _windows.popitem(last=False)
+    state.window = window
+    return window
+
+
+def _hook_window(state):
+    # Cached legacy providers cannot signal resets. Never share their evidence
+    # across Reviews, even when the session ID is unchanged.
+    if not hasattr(state, "window"):
+        state.window = _Window(state, state.owner())
+    return state.window
+
+
+def attach(provider, *, reset=False):
     mode = (provider._config or {}).get("learning_mode")
     if provider._agent_context != "primary" or not provider._session_id:
         return None
     with _lock:
-        _sessions.pop((str(get_hermes_home()), provider._session_id), None)
+        key = (str(get_hermes_home()), provider._session_id)
+        _sessions.pop(key, None)
+        state = _new_review(provider, mode)
+        if reset or state is None:
+            _windows.pop(key, None)
+        if state is not None:
+            _bind_window(state, provider)
+            _sessions[key] = state
+        return state
+
+
+def _new_review(provider, mode):
     if mode not in ("shadow", "apply") or provider._mode != "local_external":
         return None
     if mode == "apply" and (provider._auto_retain or provider._mirror_builtin_memory):
@@ -286,10 +336,7 @@ def attach(provider):
     if type(limit) is not int or not 1 <= limit <= 10:
         logger.warning("Hindsight learning disabled: learning_max_memories must be 1–10")
         return None
-    state = Review(provider, mode, limit)
-    with _lock:
-        _sessions[state.key] = state
-    return state
+    return Review(provider, mode, limit)
 
 
 class Review:
@@ -308,7 +355,6 @@ class Review:
         self.bank = provider._bank_id
         self.url = provider._api_url
         self.mode = mode
-        self.opening: tuple[str, str] | None = None  # (turn_id, message_uid), not a copy of the prompt
         self.pending = deque(maxlen=32)
         self.idle = threading.Event()
         self.idle.set()
@@ -470,11 +516,12 @@ def register(ctx):
             if not state or not state.active():
                 return
             # A new turn replaces an abandoned one, even if the new row lacks a UID.
-            state.opening = None
+            window = _hook_window(state)
+            window.opening = None
             row = conversation_history[-1] if conversation_history else None
             uid = row.get("message_uid") if isinstance(row, dict) else None
             if isinstance(turn_id, str) and turn_id and isinstance(uid, str) and uid:
-                state.opening = (turn_id, uid)
+                window.opening = (turn_id, uid)
 
     def post_llm_call(*, session_id, user_message, conversation_history=None, turn_id=None,
                       review_signals=None, side_question_token=None, **kwargs):
@@ -490,10 +537,11 @@ def register(ctx):
             trace = _Trace(session_id, trigger, flags)
             if not state.active():
                 return trace.turn(state, "inactive")
-            if not state.opening or state.opening[0] != turn_id:
+            window = _hook_window(state)
+            if not window.opening or window.opening[0] != turn_id:
                 return trace.turn(state, "unmatched_turn")
-            _, uid = state.opening
-            state.opening = None
+            _, uid = window.opening
+            window.opening = None
             enabled = flags.get("background_review_enabled")
             if enabled is not True:
                 return trace.turn(state, "disabled" if enabled is False else "missing_signals")
@@ -502,7 +550,15 @@ def register(ctx):
             turn = _turn(user_message, conversation_history, turn_id, uid)
             if turn is not None:
                 state.pending.append(turn)
-            if trigger not in ("memory", "skill", "both"):
+            owner = state.owner()
+            if owner is None:
+                return trace.turn(state, "inactive")
+            retry_enabled = owner._config.get("learning_retry_on_next_turn") is True
+            if trigger == "none" and retry_enabled and window.retry:
+                if turn is None:
+                    return trace.turn(state, "invalid_turn")
+                trigger = trace.trigger = "retry"
+            if trigger not in ("memory", "skill", "both", "retry"):
                 return trace.turn(state, "not_due" if trigger == "none" else "missing_signals")
             if not side_question_token:
                 return trace.turn(state, "no_lease")
@@ -510,6 +566,14 @@ def register(ctx):
                 return trace.turn(state, "busy")
             if not any(t.message or t.tools for t in state.pending):
                 return trace.turn(state, "no_evidence" if turn is not None else "invalid_turn")
+            # The provider may predate a hook reload. Read its resolved session config
+            # rather than relying on a new attribute on the provider's Review object.
+            timeout = owner._config.get("learning_fork_timeout", 90)
+            if isinstance(timeout, str) and re.fullmatch(r"[1-9][0-9]{0,3}", timeout):
+                timeout = int(timeout)
+            # Hermes treats nonpositive timeouts as unbounded and caps them at 1800s.
+            if type(timeout) is not int or not 1 <= timeout <= 1800:
+                return trace.turn(state, "invalid_timeout")
             state.idle.clear()
             turns = tuple(state.pending)
             trace.turn(state, "eligible")
@@ -542,13 +606,13 @@ def register(ctx):
                 else:
                     prompt += "\nNo eligible tool observations in this window."
                 handle = ctx.fork_session(side_question_token, prompt, tools=[_TOOL],
-                                          max_iterations=state.limit + 1, timeout=90)
+                                          max_iterations=state.limit + 1, timeout=timeout)
                 if handle is None:
                     result = _Result("refused")
                     return
-                trace.event("fork_accepted", tool_observations=len(observations),
+                trace.event("fork_accepted", tool_observations=len(observations), timeout_s=timeout,
                             deferred=handle.outcome == "deferred")
-                if not handle.wait(120):
+                if not handle.wait(timeout + 30):
                     result = _Result("timeout")
                     handle.cancel()
                     return
@@ -563,6 +627,9 @@ def register(ctx):
                 # Even an empty successful review closes its window. Keep arrivals
                 # during inference, including identical messages and deque overflow.
                 with module._lock:
+                    if not state.active():
+                        result = _Result("access_lost")
+                        return
                     reviewed = {id(turn) for turn in turns}
                     while state.pending and id(state.pending[0]) in reviewed:
                         state.pending.popleft()
@@ -580,7 +647,9 @@ def register(ctx):
                 with lock:
                     runs.pop(ticket, None)
                 trace.finish(result, len(staged))
-                state.idle.set()
+                with module._lock:
+                    window.retry = retry_enabled and result.outcome in {"cancelled", "superseded", "timeout"}
+                    state.idle.set()
 
         try:
             spawn_context_thread(run, name="hindsight-learning").start()

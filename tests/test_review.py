@@ -1,6 +1,8 @@
 """Offline contracts for the opt-in self-curated learning fork."""
 
+import importlib.util
 import json
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -69,6 +71,7 @@ def ctx(hermes_env, monkeypatch):
     from plugins import memory
 
     monkeypatch.setattr(memory, "import_provider_module", lambda name: plugin, raising=False)
+    monkeypatch.setattr(plugin.review, "get_hermes_home", lambda: hermes_env)
     ctx = Context()
     plugin.register(ctx)
     return ctx
@@ -106,6 +109,7 @@ class Handle:
         self.outcome = "ok"
 
     def wait(self, timeout):
+        self.wait_seconds = timeout
         return self.ready.wait(timeout)
 
 
@@ -283,6 +287,258 @@ def stage(ctx, args, origin="plugin_fork:hindsight", session="session-1"):
 def finish(ctx, state):
     ctx.handle.ready.set()
     assert state.idle.wait(2)
+
+
+@pytest.mark.parametrize("config,seconds", [({}, 90), ({"learning_fork_timeout": 300}, 300),
+                                          ({"learning_fork_timeout": "300"}, 300),
+                                          ({"learning_fork_timeout": 1}, 1),
+                                          ({"learning_fork_timeout": 1800}, 1800)])
+def test_learning_fork_timeout_and_completion_grace(provider, ctx, caplog, config, seconds):
+    caplog.set_level("INFO")
+    p, bank = make(provider, learning_mode="apply", auto_retain=False, mirror_builtin_memory=False,
+                   learning_max_memories=5, **config)
+    assert stage(ctx, begin(ctx, p))
+    finish(ctx, p._review)
+    assert ctx.forks[0][2]["timeout"] == seconds
+    assert ctx.handle.wait_seconds == seconds + 30
+    assert ctx.forks[0][2]["max_iterations"] == 6 and len(bank.retains) == 1
+    accepted, = [r for r in events(caplog) if r["event"] == "fork_accepted"]
+    assert accepted["timeout_s"] == str(seconds)
+    p.shutdown()
+
+
+@pytest.mark.parametrize("value", [0, -1, 1801, True, 2.5, None, "0", "1e2", "bad",
+                                   pytest.param("3" * 5000, id="oversized")])
+def test_invalid_learning_fork_timeout_skips_without_losing_evidence(provider, ctx, caplog, value):
+    caplog.set_level("INFO")
+    p, bank = make(provider, learning_fork_timeout=value)
+    ctx.handle.ready.set()
+    ctx.turn()
+    assert p._review.idle.wait(2)
+    assert not ctx.forks and not bank.checks and p._review.pending
+    assert events(caplog)[0]["reason"] == "invalid_timeout"
+    p.shutdown()
+
+
+def test_learning_fork_timeout_schemas(provider):
+    from hindsight_hermes.config_schema import CONFIG_SCHEMA
+
+    p, _ = make(provider)
+    for fields in (CONFIG_SCHEMA["fields"], p.get_config_schema()):
+        defaults = {f["key"]: f.get("default") for f in fields}
+        assert int(defaults["learning_fork_timeout"]) == 90
+        assert defaults["learning_retry_on_next_turn"] is False
+    p.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancelled", "superseded"])
+def test_retry_on_next_turn_until_success(provider, ctx, caplog, failure):
+    caplog.set_level("INFO")
+    p, bank = make(provider, learning_retry_on_next_turn=True)
+    ctx.turn(due=False, message="First observation.")
+    assert not ctx.forks
+    for number, outcome in enumerate([failure, "cancelled", "ok"]):
+        ctx.handle = Handle()
+        ctx.handle.outcome = outcome
+        ctx.turn(due=False, skill_due=number == 0, token=f"lease-{number}")
+        finish(ctx, p._review)
+        assert len(ctx.forks) == number + 1
+        assert ctx.forks[-1][0] == f"lease-{number}"
+        assert f"last {number + 2} user turns" in ctx.forks[-1][1]
+    assert not p._review.pending and not bank.retains
+    assert [e["trigger"] for e in events(caplog) if e["event"] == "fork_accepted"] == ["skill", "retry", "retry"]
+    ctx.turn(due=False)
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 3
+    p.shutdown()
+
+
+def retry_provider(provider, **overrides):
+    config = dict(learning_mode="apply", auto_retain=False, mirror_builtin_memory=False,
+                  learning_retry_on_next_turn=True)
+    return make(provider, **{**config, **overrides})
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate"])
+def test_expired_retry_waits_for_valid_turn(provider, ctx, caplog, problem):
+    caplog.set_level("INFO")
+    p, bank = retry_provider(provider)
+    cancelled = threading.Event()
+    ctx.handle.wait = lambda timeout: False
+    ctx.handle.cancel = cancelled.set
+    old = begin(ctx, p)
+    finish(ctx, p._review)
+    assert cancelled.is_set() and not stage(ctx, old)
+
+    row = dict(role="user", content="Ambiguous turn.", message_uid="current")
+    event = dict(session_id="session-1", turn_id="bad", user_message=row["content"])
+    ctx.hooks["pre_llm_call"](**event, conversation_history=[row])
+    history = [] if problem == "missing" else [row, row.copy()]
+    ctx.hooks["post_llm_call"](**event, conversation_history=history, side_question_token="bad-lease",
+                               review_signals=dict(background_review_enabled=True, memory_review_due=False,
+                                                   skill_review_due=False))
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 1 and events(caplog)[-1]["reason"] == "invalid_turn"
+    assert [t.message for t in p._review.pending] == [old["evidence"]]
+
+    ctx.handle = Handle()
+    ctx.started.clear()
+    ctx.turn(due=False, token="fresh-lease")
+    assert ctx.started.wait(2) and ctx.forks[-1][0] == "fresh-lease"
+    ticket = ctx.forks[-1][1].split("Review ticket: ")[1].split()[0]
+    assert not stage(ctx, old) and stage(ctx, dict(old, ticket=ticket))
+    finish(ctx, p._review)
+    assert len(bank.retains) == 1 and not p._review.pending
+    p.shutdown()
+
+
+def test_legacy_provider_reset_does_not_reuse_hook_window(provider, ctx, monkeypatch):
+    # Reload only the hooks. The cached provider creates bare Reviews without reset signaling.
+    spec = importlib.util.spec_from_file_location("hindsight_hermes.reload_hooks", plugin.review.__file__)
+    hooks = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, hooks)
+    spec.loader.exec_module(hooks)
+    hooks.get_hermes_home = plugin.review.get_hermes_home
+    hooks.register(ctx)
+    monkeypatch.setattr(plugin.review, "_bind_window", lambda state, owner: None)
+    p, _ = retry_provider(provider)
+    ctx.handle.outcome = "cancelled"
+    ctx.turn(message="Before reset.")
+    finish(ctx, p._review)
+    ctx.turn(due=False)
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 2
+    p.on_session_switch("session-1", reset=True)
+    ctx.turn(due=False, message="After reset.")
+    finish(ctx, p._review)
+    assert [t.message for t in p._review.pending] == ["After reset."]
+    assert len(ctx.forks) == 2
+    p.shutdown()
+
+
+@pytest.mark.parametrize("boundary", ["compression", "initialize", "replace"])
+def test_retry_survives_provider_refresh_between_hooks(provider, ctx, boundary):
+    p, bank = retry_provider(provider)
+    old = begin(ctx, p)
+    assert stage(ctx, old)
+    ctx.handle.outcome = "cancelled"
+    finish(ctx, p._review)
+    ctx.handle = Handle()
+    ctx.started.clear()
+    row = dict(role="user", message_uid="next-uid", content="Prefer ECC memory too.")
+    event = dict(session_id="session-1", turn_id="next", user_message=row["content"], conversation_history=[row])
+    ctx.hooks["pre_llm_call"](**event)
+    if boundary == "compression":
+        p.on_session_switch("session-1", parent_session_id="session-1", reason="compression")
+    elif boundary == "initialize":
+        p.initialize("session-1")
+    else:
+        p.shutdown()
+        del p
+        p, bank = retry_provider(provider)
+    assert [t.message for t in p._review.pending] == [old["evidence"]]
+    ctx.hooks["post_llm_call"](**event, side_question_token="new-lease", review_signals=dict(
+        background_review_enabled=True, memory_review_due=False, skill_review_due=False))
+    assert ctx.started.wait(2) and len(ctx.forks) == 2
+    ticket = ctx.forks[-1][1].split("Review ticket: ")[1].split()[0]
+    assert not stage(ctx, old) and stage(ctx, dict(old, ticket=ticket))
+    assert stage(ctx, dict(old, ticket=ticket, evidence=row["content"], fact="The user prefers ECC memory."))
+    finish(ctx, p._review)
+    assert len(bank.retains) == 1
+    assert [i["metadata"]["evidence_turn_id"] for i in bank.retains[0]["items"]] == ["turn-1", "next"]
+    assert not p._review.pending
+    p.shutdown()
+
+
+@pytest.mark.parametrize("flag", [False, "false", "true", 1, None])
+def test_retry_needs_explicit_boolean(provider, ctx, flag):
+    p, _ = retry_provider(provider, learning_retry_on_next_turn=flag)
+    ctx.handle.outcome = "timeout"
+    ctx.turn()
+    finish(ctx, p._review)
+    ctx.turn(due=False)
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 1 and len(p._review.pending) == 2
+    p.shutdown()
+
+
+@pytest.mark.parametrize("change", ["reset", "bank", "mode", "user", "session", "opt_out", "profile", "off"])
+def test_retry_window_never_crosses_boundaries(provider, ctx, change, monkeypatch, hermes_env):
+    p, _ = retry_provider(provider)
+    ctx.handle.outcome = "cancelled"
+    ctx.turn()
+    finish(ctx, p._review)
+    assert p._review.pending
+    if change == "reset":
+        p.on_session_switch("session-1", reset=True)
+    elif change == "user":
+        p.initialize("session-1", user_id="different")
+    elif change == "session":
+        p.on_session_switch("other-session")
+    else:
+        p.shutdown()
+        if change == "profile":
+            monkeypatch.setattr(plugin.review, "get_hermes_home", lambda: hermes_env / "other")
+        if change == "off":
+            disabled, _ = retry_provider(provider, learning_mode="off")
+            disabled.shutdown()
+        updates = {"bank": dict(bank_id="other"), "mode": dict(learning_mode="shadow"),
+                   "opt_out": dict(learning_retry_on_next_turn=False)}
+        p, _ = retry_provider(provider, **updates.get(change, {}))
+    assert not p._review.pending
+    ctx.turn(due=False, session=p._session_id)
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 1
+    p.shutdown()
+
+
+def test_replaced_review_cannot_write_or_overlap_retry(provider, ctx):
+    p, old_bank = retry_provider(provider)
+    old = begin(ctx, p)
+    assert stage(ctx, old)
+    replacement, bank = retry_provider(provider)
+    ctx.turn(due=True)
+    assert not replacement._review.idle.is_set() and not stage(ctx, old)
+    ctx.handle.outcome = "cancelled"
+    finish(ctx, p._review)
+    p.shutdown()
+    assert len(ctx.forks) == 1 and not old_bank.retains
+    ctx.turn(due=False, enabled=False)
+    ctx.turn(due=False, token=None)
+    ctx.turn(signals={"background_review_enabled": True})
+    assert len(ctx.forks) == 1
+    ctx.handle = Handle()
+    ctx.turn(due=False)
+    finish(ctx, replacement._review)
+    assert len(ctx.forks) == 2 and not bank.retains and not replacement._review.pending
+    replacement.shutdown()
+
+
+def test_retry_never_replays_unverified_write(provider, ctx):
+    p, bank = retry_provider(provider)
+    ctx.handle.outcome = "timeout"
+    ctx.turn()
+    finish(ctx, p._review)
+    ctx.handle = Handle()
+    ctx.started.clear()
+
+    async def uncertain(**kwargs):
+        bank.retains.append(kwargs)
+        raise TimeoutError
+
+    bank.aretain_batch = uncertain
+    ctx.turn(due=False, message="Use quiet cooling.")
+    assert ctx.started.wait(2)
+    ticket = ctx.forks[-1][1].split("Review ticket: ")[1].split()[0]
+    assert stage(ctx, dict(ticket=ticket, fact="The user prefers quiet cooling.", knowledge_source="user",
+                           evidence="Use quiet cooling.", future_value="Hardware selection."))
+    finish(ctx, p._review)
+    p.on_session_switch("session-1", reason="compression")
+    assert not p._review.pending
+    ctx.turn(due=False)
+    finish(ctx, p._review)
+    assert len(ctx.forks) == 2 and len(bank.retains) == 1 and not ctx.cards
+    p.shutdown()
 
 
 @pytest.mark.parametrize("limit", [1, 5, 10])

@@ -117,6 +117,21 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             description="Maximum across both sources (1–10). Invalid values disable learning.",
         ),
         ProviderField(
+            key="learning_fork_timeout",
+            label="Learning fork timeout (seconds)",
+            kind=KIND_NUMBER,
+            default="90",
+            description="Whole fork (1–1800). Completion wait adds 30 seconds. Invalid values skip review.",
+        ),
+        ProviderField(
+            key="learning_retry_on_next_turn",
+            label="Retry interrupted learning reviews",
+            kind=KIND_BOOL,
+            default=False,
+            inline=True,
+            description="Retry cancelled or timed-out learning after the next eligible turn in this session.",
+        ),
+        ProviderField(
             key="recall_budget",
             label="Recall budget",
             kind=KIND_SELECT,
